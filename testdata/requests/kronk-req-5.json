@@ -2,6 +2,7 @@
   "enable_thinking": true,
   "max_tokens": 32000,
   "messages": [
+    {"role": "user", "content": "Check whether the talks directory exists."},
     {
       "content": "",
       "reasoning_content": "The user approved the plan. Let me now implement the tic-tac-toe game in Go. I need to create the file `examples/talks/tictactoe/main.go`.\n\nLet me first check if the directory exists, then create the file.\n",

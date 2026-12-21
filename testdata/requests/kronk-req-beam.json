@@ -1,4 +1,14 @@
 {
+  "chat_template_kwargs": {
+    "Llama-3.2-1B-Instruct-GGUF": {"messages": [
+      {"role": "system", "content": "Preserve note contents exactly."},
+      {"role": "user", "content": "Write a note and check the current directory."},
+      {"role": "assistant", "tool_calls": [{"id": "call_note_1", "type": "function", "function": {"name": "write_note", "arguments": {"count": 3, "options": {"active": true, "labels": ["café", "draft"]}, "text": "  café & <tag> literal \\n\nnext line  "}}}]},
+      {"role": "tool", "tool_call_id": "call_note_1", "content": "Note saved."},
+      {"role": "assistant", "tool_calls": [{"id": "call_bash_1", "type": "function", "function": {"name": "bash", "arguments": {"command": "pwd"}}}]},
+      {"role": "tool", "tool_call_id": "call_bash_1", "content": "/workspace"}
+    ]}
+  },
   "messages": [
     {"role": "system", "content": "Preserve note contents exactly."},
     {"role": "user", "content": "Write a note and check the current directory."},

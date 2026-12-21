@@ -2,6 +2,7 @@
   "enable_thinking": true,
   "max_tokens": 32000,
   "messages": [
+    {"role": "user", "content": "Read the updated main.go file."},
     {
       "content": "",
       "reasoning_content": "The code compiles cleanly. Let me verify the final file looks good.\n",

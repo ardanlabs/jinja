@@ -2,6 +2,7 @@
   "enable_thinking": true,
   "max_tokens": 32000,
   "messages": [
+    {"role": "user", "content": "Format and vet the example."},
     {
       "content": "",
       "reasoning_content": "Good, now let me run go fmt and go vet to validate the code.\n",

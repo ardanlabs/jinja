@@ -154,7 +154,7 @@ def main() -> int:
     out: dict[str, str] = {}
     for tpl_path in templates:
         tpl_name = tpl_path.stem
-        template = env.get_template(tpl_path.name)
+        template = env.from_string(tpl_path.read_text())
         for req_name, req in parsed_requests.items():
             ctx = build_context(req)
             ctx.update(req.get("chat_template_kwargs", {}).get(tpl_name, {}))

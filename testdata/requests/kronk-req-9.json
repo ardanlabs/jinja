@@ -2,6 +2,7 @@
   "enable_thinking": true,
   "max_tokens": 32000,
   "messages": [
+    {"role": "user", "content": "Rewrite the tic-tac-toe example."},
     {
       "content": "Now let me rewrite the file properly with `playerX` and `playerO` functions that validate against the board, and remove unused code:\n\n",
       "reasoning_content": "Now let me fix the `playerX` and `playerO` functions to properly validate against the board, and also remove the unused `getValidMoves` function. Let me also refactor `playGame` to actually use the `playerX` and `playerO` functions as requested.\n\nActually, looking at the requirements again:\n- \"I need functions called playerX and playerO that is used when it's that player's turn to choose a space. I need to encapsulate that functionality.\"\n\nThe current `playerX` and `playerO` functions don't take the board as a parameter and don't validate if the space is occupied. I need to refactor them to take the board and return the index, or return the board with the move applied.\n\nLet me rewrite the file more cleanly.\n",

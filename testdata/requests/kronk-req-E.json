@@ -2,6 +2,7 @@
   "enable_thinking": true,
   "max_tokens": 32000,
   "messages": [
+    {"role": "user", "content": "Build the tic-tac-toe example."},
     {
       "content": "",
       "reasoning_content": "The file formats and vets cleanly. Now let me build it to validate compilation, then remove the binary.\n",

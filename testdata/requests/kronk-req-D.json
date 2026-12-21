@@ -2,6 +2,7 @@
   "enable_thinking": true,
   "max_tokens": 32000,
   "messages": [
+    {"role": "user", "content": "Format the code from the example directory."},
     {
       "content": "",
       "reasoning_content": "The module is `github.com/ardanlabs/kronk` but the examples/talks/tictactoe directory isn't part of the main module. Let me just compile it directly in that directory.\n",
