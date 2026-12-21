@@ -2,6 +2,7 @@
   "enable_thinking": true,
   "max_tokens": 32000,
   "messages": [
+    {"role": "user", "content": "Write a tic-tac-toe example in Go."},
     {
       "content": "",
       "reasoning_content": "The directory exists, so I can create the file directly.\n",

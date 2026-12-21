@@ -2,6 +2,7 @@
   "enable_thinking": true,
   "max_tokens": 32000,
   "messages": [
+    {"role": "user", "content": "Check the module path in go.mod."},
     {
       "content": "",
       "reasoning_content": "The package doesn't exist in the module. Let me check the go.mod and see how packages are structured.\n",

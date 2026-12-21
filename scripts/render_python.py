@@ -7,7 +7,7 @@ and writes the results to stdout as JSON.
 Output shape:
 
     {
-      "<template_name>/<request_name>": "<rendered text, or RENDER ERROR: ...>",
+      "<template_name>/<request_name>": "<rendered text>",
       ...
     }
 
@@ -106,21 +106,12 @@ def build_context(req: dict) -> dict:
         "eos_token": "</s>",
         "enable_thinking": False,
         "thinking": False,
-        "reasoning_effort": "medium",
         "model_identity": "You are a helpful assistant.",
         "builtin_tools": [],
         "date": "2024-01-01",
         "date_string": "2024-01-01",
         "tools_in_user_message": False,
     }
-
-
-def render_one(env, template_src: str, ctx: dict) -> str:
-    try:
-        compiled = env.from_string(template_src)
-        return compiled.render(**ctx)
-    except Exception as e:  # TemplateError, UndefinedError, anything raised by the template
-        return f"RENDER ERROR: {e}\n"
 
 
 def normalize_tool_call_arguments(req: dict) -> None:
@@ -163,11 +154,15 @@ def main() -> int:
     out: dict[str, str] = {}
     for tpl_path in templates:
         tpl_name = tpl_path.stem
-        tpl_src = tpl_path.read_text()
+        template = env.from_string(tpl_path.read_text())
         for req_name, req in parsed_requests.items():
             ctx = build_context(req)
             ctx.update(req.get("chat_template_kwargs", {}).get(tpl_name, {}))
-            out[f"{tpl_name}/{req_name}"] = render_one(env, tpl_src, ctx)
+            key = f"{tpl_name}/{req_name}"
+            try:
+                out[key] = template.render(**ctx)
+            except Exception as exc:
+                raise RuntimeError(f"rendering {key}: {exc}") from exc
 
     json.dump(out, sys.stdout)
     return 0

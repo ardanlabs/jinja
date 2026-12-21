@@ -2,6 +2,7 @@
   "enable_thinking": true,
   "max_tokens": 32000,
   "messages": [
+    {"role": "user", "content": "Edit the tic-tac-toe program."},
     {
       "content": "",
       "reasoning_content": "I notice the comments in the `lines` array lost their alignment. Let me fix that.\n",

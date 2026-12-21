@@ -2,6 +2,7 @@
   "enable_thinking": true,
   "max_tokens": 32000,
   "messages": [
+    {"role": "user", "content": "Run go vet on the tic-tac-toe package."},
     {
       "content": "",
       "reasoning_content": "The vet command is failing because it's trying to run from the wrong directory. Let me run it from the module root with the proper path.\n",

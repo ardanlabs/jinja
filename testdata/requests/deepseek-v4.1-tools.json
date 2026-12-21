@@ -1,5 +1,15 @@
 {
-  "chat_template_kwargs": {"DeepSeek-V4.1-Flash": {"thinking_mode": "thinking", "reasoning_effort": "high"}},
+  "chat_template_kwargs": {
+    "DeepSeek-V4.1-Flash": {"thinking_mode": "thinking", "reasoning_effort": "high"},
+    "Llama-3.2-1B-Instruct-GGUF": {"messages": [
+      {"role": "system", "content": "Use tools when needed."},
+      {"role": "user", "content": "Analyze these inputs."},
+      {"role": "assistant", "tool_calls": [{"id": "first", "type": "function", "function": {"name": "analyze", "arguments": {"city": "Paris"}}}]},
+      {"role": "tool", "tool_call_id": "first", "content": "first result"},
+      {"role": "assistant", "tool_calls": [{"id": "second", "type": "function", "function": {"name": "analyze", "arguments": {"count": 2, "options": {"enabled": true, "tags": ["a", "b"]}}}}]},
+      {"role": "tool", "tool_call_id": "second", "content": "second result"}
+    ]}
+  },
   "messages": [
     {"role": "system", "content": "Use tools when needed."},
     {"role": "user", "content": "Analyze these inputs."},

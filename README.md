@@ -151,6 +151,7 @@ The test suite compiles and renders the chat templates from these models:
 | Llama-3.2-1B-Instruct             | Llama 3.2          |
 | Ministral-3-14B-Instruct-2512     | Mistral 3          |
 | Mistral-Medium-3.5-128B           | Mistral Medium 3.5 |
+| NemoChonk-Nano-95B-A7B-Preview    | NemoChonk          |
 | NVIDIA-Nemotron-3-Super-120B-A12B | Nemotron 3         |
 | Qwen2-Audio-7B                    | Qwen2-Audio        |
 | Qwen3-8B                          | Qwen3              |

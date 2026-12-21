@@ -1,5 +1,16 @@
 {
-  "chat_template_kwargs": {"Inkling-2-Mini": {"reasoning_effort": 0.37}},
+  "chat_template_kwargs": {
+    "Inkling-2-Mini": {"reasoning_effort": 0.37},
+    "Llama-3.2-1B-Instruct-GGUF": {"messages": [
+      {"role": "system", "content": "Keep the original argument values."},
+      {"role": "user", "content": "Analyze the note and look up its status."},
+      {"role": "assistant", "tool_calls": [{"id": "note", "type": "function", "function": {"name": "analyze", "arguments": {"count": 9007199254740993, "options": {"a": [2, 1], "z": true}, "text": "café & <tag>\nnext line"}}}]},
+      {"role": "tool", "tool_call_id": "note", "content": "Analysis complete."},
+      {"role": "assistant", "tool_calls": [{"id": "status", "type": "function", "function": {"name": "lookup", "arguments": {"id": 17}}}]},
+      {"role": "tool", "tool_call_id": "status", "content": "Ready."},
+      {"role": "assistant", "name": "reporter", "content": "Both finished."}
+    ]}
+  },
   "messages": [
     {"role": "system", "content": "Keep the original argument values."},
     {"role": "user", "content": "Analyze the note and look up its status."},
