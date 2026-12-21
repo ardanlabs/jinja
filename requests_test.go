@@ -61,18 +61,21 @@ func TestRequestsAgainstTemplates(t *testing.T) {
 						}
 					}
 
-					var got string
-					result, err := tmpl.Render(data)
+					got, err := tmpl.Render(data)
 					if err != nil {
-						got = "RENDER ERROR: " + err.Error() + "\n"
-					} else {
-						got = result
+						t.Fatalf("render: %v", err)
+					}
+					if strings.TrimSpace(got) == "" {
+						t.Fatal("rendered an empty prompt")
+					}
+
+					if templateName == "NemoChonk-Nano-95B-A7B-Preview-MXFP4" && reqName == "kronk-req-1" {
+						if !strings.Contains(got, `[MODEL_SETTINGS]{"reasoning_effort": "high"}[/MODEL_SETTINGS]`) {
+							t.Errorf("expected default high reasoning effort, got %q", got)
+						}
 					}
 
 					if templateName == "DeepSeek-V4.1-Flash" && strings.HasPrefix(reqName, "deepseek-v4.1-") {
-						if err != nil {
-							t.Fatalf("render valid V4.1 request: %v", err)
-						}
 						if reqName == "deepseek-v4.1-tools" {
 							for _, fragment := range []string{
 								"Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)",
@@ -144,8 +147,8 @@ func TestRequestsAgainstTemplates(t *testing.T) {
 // buildRenderData turns a captured request body into the variable map the chat
 // template expects. The known chat templates in this repo reference messages,
 // tools, and a handful of well-known control variables (bos_token,
-// add_generation_prompt, enable_thinking, ...). We provide neutral defaults
-// for those so every template can render without panicking on a missing name.
+// add_generation_prompt, enable_thinking, ...). Leave reasoning_effort unset
+// so each template applies its own default unless a fixture overrides it.
 //
 // IMPORTANT: this map must stay in sync with build_context() in
 // scripts/render_python.py — both engines must see the exact same context.
@@ -158,7 +161,6 @@ func buildRenderData(req map[string]any) map[string]any {
 		"eos_token":             "</s>",
 		"enable_thinking":       false,
 		"thinking":              false,
-		"reasoning_effort":      "medium",
 		"model_identity":        "You are a helpful assistant.",
 		"builtin_tools":         []any{},
 		"date":                  "2024-01-01",
