@@ -63,6 +63,10 @@ func TestNumericEquality(t *testing.T) {
 		{"nan and itself", `{{ nan == nan }}`, "False"},
 		{"integer and infinity", `{{ min_int == inf }}`, "False"},
 		{"float infinity", `{{ inf == inf }}`, "True"},
+		{"unique mixed numbers", `{{ [true,1,1.0,0.0,false,0,1.5,1.5,'1']|unique }}`, "[True, 0.0, 1.5, '1']"},
+		{"unique large integers", `{{ [9007199254740993,9007199254740992.0,9007199254740992]|unique|length }}`, "2"},
+		{"unique integer boundaries", `{{ [min_int,-9223372036854775808.0,9223372036854775808.0,9223372036854775807]|unique|length }}`, "3"},
+		{"unique nonfinite floats", `{{ [nan,nan,inf,inf,-inf,-inf]|unique|length }}`, "4"},
 		// sameas tests identity, not numeric equality.
 		{"integer and float are not identical", `{{ 1 is sameas(1.0) }}`, "False"},
 		{"true and integer are not identical", `{{ true is sameas(1) }}`, "False"},
@@ -242,6 +246,11 @@ func TestSelectionFilters(t *testing.T) {
 		{"reject test argument", `{{ [0, 1, 2] | reject('equalto', 2) | list }}`, "[0, 1]"},
 		{"selectattr test argument", `{{ rows | selectattr('enabled', 'equalto', false) | map(attribute='id') | list }}`, "[2]"},
 		{"rejectattr test argument", `{{ rows | rejectattr('enabled', 'equalto', false) | map(attribute='id') | list }}`, "[1, 3]"},
+		{"unique original spelling", `{{ ['Été','été','A','a','B']|unique|join(',') }}`, "Été,A,B"},
+		{"unique nested attribute", `{{ [{'p':{'id':'B'}}, {'p':{'id':'b'}}, {}, {'p':{'id':none}}, {}]|unique(attribute='p.id') }}`, "[{'p': {'id': 'B'}}, {}, {'p': {'id': None}}]"},
+		{"unique structural keys", `{{ [[1], [1.0], {'n':true}, {'n':1}, [2]]|unique }}`, "[[1], {'n': True}, [2]]"},
+		{"unique callable keys", `{{ [range, range, dict, dict]|unique|length }}`, "4"},
+		{"unique result independent", `{% set a = [3,1,2] %}{% set b = a|unique %}{% set _ = b.pop(0) %}{{ a }}:{{ b }}`, "[3, 1, 2]:[1, 2]"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			tmpl, err := jinja.Compile(tc.source)
@@ -466,6 +475,37 @@ func TestForLoop(t *testing.T) {
 
 	if result != "a, b, c" {
 		t.Errorf("expected 'a, b, c', got %q", result)
+	}
+}
+
+func TestLoopState(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		source string
+		want   string
+	}{
+		{"neighbors and reverse positions", `{% for x in [1,2,3] %}{{ loop.previtem|default('-') }}{{ loop.nextitem|default('-') }}:{{ loop.revindex }}{{ loop.revindex0 }};{% endfor %}`, "-2:32;13:21;2-:10;"},
+		{"dynamic access after changed", `{% for x in [1,1,2] %}{% if loop.first %}{{ loop.changed(x) }}{% else %}{{ loop['changed'](x) }}{% endif %}:{{ loop.index }};{% endfor %}`, "True:1;False:2;True:3;"},
+		{"alias across iterations", `{% set ns = namespace() %}{% for x in [1,2] %}{% if loop.first %}{% set ns.outer = loop %}{% endif %}{% for y in [1,2] %}{{ ns.outer.index }}{{ loop.index }};{% endfor %}{% endfor %}`, "11;12;21;22;"},
+		{"saved cycle", `{% set ns = namespace() %}{% for x in [1,2] %}{% if loop.first %}{% set ns.pick = loop.cycle %}{% endif %}{{ loop.cycle('a','b') }}{% endfor %}{{ ns.pick('a','b') }}`, "aba"},
+		{"nested macro captures both scopes", `{% set ns = namespace() %}{% for x in [1,2] %}{% for y in [3,4] %}{% if x == 1 and y == 3 %}{% macro show() %}{{ x }}{{ y }}{% endmacro %}{% set ns.saved = show %}{% endif %}{% endfor %}{% endfor %}{{ ns.saved() }}`, "13"},
+		{"saved caller", `{% set ns = namespace() %}{% macro save() %}{% set ns.saved = caller %}{% endmacro %}{% for x in ['a','b'] %}{% if loop.first %}{% call save() %}{{ x }}{% endcall %}{% endif %}{% endfor %}{{ ns.saved() }}`, "a"},
+		{"assignment before continue", `{% set v = 'outer' %}{% for x in [1,2] %}{% if loop.first %}{% set v = 'inner' %}{% continue %}{% endif %}{{ v }}{% endfor %}`, "outer"},
+		{"shadowed metadata", `{% for x in [1,2] %}{% if loop.first %}{% set loop = {'index': 9} %}{% endif %}{{ loop.index }}{% endfor %}`, "92"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tmpl, err := jinja.Compile(tc.source)
+			if err != nil {
+				t.Fatalf("compile: %v", err)
+			}
+			got, err := tmpl.Render(nil)
+			if err != nil {
+				t.Fatalf("render: %v", err)
+			}
+			if got != tc.want {
+				t.Errorf("got %q, want %q", got, tc.want)
+			}
+		})
 	}
 }
 

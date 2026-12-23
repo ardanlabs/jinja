@@ -301,6 +301,15 @@ func (v Value) Equals(other Value) bool {
 	return v.equals(other, nil)
 }
 
+// exactInt reports whether a float has an equal int64 key. The bounds also
+// reject infinities and NaN before conversion.
+func exactInt(f float64) (int64, bool) {
+	if f >= -0x1p63 && f < 0x1p63 && math.Trunc(f) == f {
+		return int64(f), true
+	}
+	return 0, false
+}
+
 // A repeated pair closes a cycle. The outer comparison still checks siblings.
 type comparison struct {
 	left, right any
@@ -327,10 +336,8 @@ func (v Value) equals(other Value, path *comparison) bool {
 			v, other = other, v
 		}
 		if other.IsFloat() {
-			f := other.AsFloat()
-			// Convert only integral floats in the int64 range. These bounds
-			// also reject infinities and NaN without converting them.
-			return f >= -0x1p63 && f < 0x1p63 && math.Trunc(f) == f && toInt64(v) == int64(f)
+			i, ok := exactInt(other.AsFloat())
+			return ok && toInt64(v) == i
 		}
 
 		return toInt64(v) == toInt64(other)

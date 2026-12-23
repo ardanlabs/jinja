@@ -1,6 +1,7 @@
 package jinja_test
 
 import (
+	"strconv"
 	"strings"
 	"testing"
 
@@ -33,6 +34,89 @@ func BenchmarkRender_Simple(b *testing.B) {
 		if _, err := tmpl.Render(data); err != nil {
 			b.Fatal(err)
 		}
+	}
+}
+
+// =============================================================================
+// Unique benchmarks measure the filter without converting or printing the list.
+// =============================================================================
+
+func BenchmarkRender_Unique(b *testing.B) {
+	const size = 1024
+	distinct := make([]string, size)
+	repeated := make([]string, size)
+	mixed := make([]any, size)
+	rows := make([]map[string]any, size)
+	for i := range size {
+		distinct[i] = "key" + strconv.Itoa(i)
+		repeated[i] = distinct[i%8]
+		mixed[i] = i / 2
+		if i%2 == 1 {
+			mixed[i] = float64(i / 2)
+		}
+		rows[i] = map[string]any{"id": i % 256}
+	}
+	for _, tc := range []struct {
+		name   string
+		items  any
+		source string
+		want   string
+	}{
+		{"small", []string{"IMS", "ims", "iot", "Internet"}, `{{ items|unique|length }}`, "3"},
+		{"distinct", distinct, `{{ items|unique|length }}`, "1024"},
+		{"repeated", repeated, `{{ items|unique|length }}`, "8"},
+		{"mixedNumbers", mixed, `{{ items|unique|length }}`, "512"},
+		{"attribute", rows, `{{ items|unique(attribute='id')|length }}`, "256"},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			tmpl, err := jinja.Compile(tc.source)
+			if err != nil {
+				b.Fatal(err)
+			}
+			data := map[string]jinja.Value{"items": jinja.FromGoValue(tc.items)}
+			for b.Loop() {
+				got, err := tmpl.RenderValues(data)
+				if err != nil {
+					b.Fatal(err)
+				}
+				if got != tc.want {
+					b.Fatalf("unique count: got %q, want %q", got, tc.want)
+				}
+			}
+		})
+	}
+}
+
+// =============================================================================
+// Loop benchmarks use pre-converted input to isolate iteration costs.
+// =============================================================================
+
+func BenchmarkRender_Loop(b *testing.B) {
+	items := make([]int, 100)
+	for i := range items {
+		items[i] = i
+	}
+	data := map[string]jinja.Value{"items": jinja.FromGoValue(items)}
+	for _, tc := range []struct {
+		name   string
+		source string
+	}{
+		{"plain", `{% for x in items %}{{ x }}{% endfor %}`},
+		{"metadata", `{% for x in items %}{{ loop.index }}:{{ x }}{% if not loop.last %},{% endif %}{% endfor %}`},
+		{"filtered", `{% for x in items if x is odd %}{{ x }}{% endfor %}`},
+		{"cycle", `{% for x in items %}{{ loop.cycle('a', 'b') }}{% endfor %}`},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			tmpl, err := jinja.Compile(tc.source)
+			if err != nil {
+				b.Fatal(err)
+			}
+			for b.Loop() {
+				if _, err := tmpl.RenderValues(data); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
 	}
 }
 

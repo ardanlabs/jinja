@@ -970,23 +970,63 @@ func filterUnique(args []Value, kwargs map[string]Value) (Value, error) {
 	src := iterableItems(args[0])
 	caseSensitive := builtinArgument(args, kwargs, 1, "case_sensitive", NewBool(false)).IsTruthy()
 	attribute := builtinArgument(args, kwargs, 2, "attribute", None())
-	var seen []Value
-	var items []Value
-	for _, item := range src {
+	path := printValue(attribute)
+
+	// Keep the original item for output. Only its comparison key is normalized.
+	texts := make(map[string]struct{})
+	integers := make(map[int64]struct{})
+	floats := make(map[float64]struct{})
+	var others []Value
+	// Grow a slice of positions rather than copying full Values on each resize.
+	positions := make([]int, 0, 8)
+	for pos, item := range src {
 		key := item
 		if !attribute.IsNone() {
-			key = builtinAttribute(item, printValue(attribute), Undefined())
+			key = builtinAttribute(item, path, Undefined())
 		}
-		if !caseSensitive && key.IsString() {
-			key = NewString(strings.ToLower(key.AsString()))
+
+		var first bool
+		switch key.kind {
+		case KindString:
+			s := key.AsString()
+			if !caseSensitive {
+				s = strings.ToLower(s)
+			}
+			first = addUnique(texts, s)
+		case KindBool, KindInt:
+			first = addUnique(integers, toInt64(key))
+		case KindFloat:
+			f := key.AsFloat()
+			if i, ok := exactInt(f); ok {
+				first = addUnique(integers, i)
+			} else {
+				first = math.IsNaN(f) || addUnique(floats, f)
+			}
+		case KindCallable:
+			first = true
+		default:
+			// Lists and dictionaries compare by contents, not pointer identity.
+			first = !slices.ContainsFunc(others, key.Equals)
+			if first {
+				others = append(others, key)
+			}
 		}
-		if !slices.ContainsFunc(seen, key.Equals) {
-			seen = append(seen, key)
-			items = append(items, item)
+		if first {
+			positions = append(positions, pos)
 		}
 	}
 
+	items := make([]Value, len(positions))
+	for i, pos := range positions {
+		items[i] = src[pos]
+	}
 	return NewList(items), nil
+}
+
+func addUnique[K comparable](seen map[K]struct{}, key K) bool {
+	before := len(seen)
+	seen[key] = struct{}{}
+	return len(seen) != before
 }
 
 func filterList(args []Value, kwargs map[string]Value) (Value, error) {

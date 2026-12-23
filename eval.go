@@ -22,8 +22,10 @@ var (
 // =============================================================================
 
 type scope struct {
-	vars   map[string]Value
-	parent *scope
+	vars     map[string]Value
+	parent   *scope
+	loop     *loopState
+	captured bool
 }
 
 func newScope(parent *scope) *scope {
@@ -34,6 +36,9 @@ func (s *scope) get(name string) (Value, bool) {
 	if v, ok := s.vars[name]; ok {
 		return v, true
 	}
+	if s.loop != nil && name == "loop" {
+		return s.loop.value(), true
+	}
 	if s.parent != nil {
 		return s.parent.get(name)
 	}
@@ -41,7 +46,19 @@ func (s *scope) get(name string) (Value, bool) {
 }
 
 func (s *scope) set(name string, val Value) {
+	if name == "loop" {
+		s.loop = nil
+	}
 	s.vars[name] = val
+}
+
+// A closure can outlive any enclosing iteration. Stop before the shared
+// builtins scope, which is immutable and has no parent.
+func (s *scope) capture() *scope {
+	for p := s; p.parent != nil && !p.captured; p = p.parent {
+		p.captured = true
+	}
+	return s
 }
 
 // =============================================================================
@@ -135,29 +152,14 @@ func (e *evaluator) execFor(n *forNode) error {
 }
 
 func (e *evaluator) execForItems(n *forNode, iterVal Value, depth int64) error {
-
-	var items []Value
-	switch {
-	case iterVal.IsList():
-		items = iterVal.AsList().Items
-	case iterVal.IsDict():
-		d := iterVal.AsDict()
-		for _, key := range d.Keys {
-			items = append(items, NewString(key))
-		}
-	case iterVal.IsString():
-		for _, r := range iterVal.AsString() {
-			items = append(items, NewString(string(r)))
-		}
-	default:
-		// Empty iteration.
-	}
+	items := iterableItems(iterVal)
 
 	// Apply filter if present.
-	if n.filterExpr != nil {
+	if n.filterExpr != nil && len(items) > 0 {
 		var filtered []Value
+		child := newScope(e.scope)
 		for _, item := range items {
-			child := newScope(e.scope)
+			clear(child.vars)
 			bindLoopItem(child, n, item)
 			old := e.scope
 			e.scope = child
@@ -180,24 +182,10 @@ func (e *evaluator) execForItems(n *forNode, iterVal Value, depth int64) error {
 		return nil
 	}
 
-	total := int64(len(items))
-
-	// Loop metadata persists, but each iteration gets its own assignment scope.
-	loop := NewDict()
-	ld := loop.AsDict()
-	ld.Set("length", NewInt(total))
-	ld.Set("depth", NewInt(depth+1))
-	ld.Set("depth0", NewInt(depth))
-	var previous Value
-	ld.Set("changed", NewCallable("loop.changed", func(args []Value, kwargs map[string]Value) (Value, error) {
-		current := NewList(args)
-		changed := !current.Equals(previous)
-		previous = current
-		return NewBool(changed), nil
-	}))
+	loop := loopState{items: items, depth: depth}
 	if n.recursive {
-		parent := e.scope
-		ld.Set("__call__", NewCallable("loop", func(args []Value, kwargs map[string]Value) (Value, error) {
+		parent := e.scope.capture()
+		loop.value().AsDict().Set("__call__", NewCallable("loop", func(args []Value, kwargs map[string]Value) (Value, error) {
 			if len(args) != 1 {
 				return Undefined(), fmt.Errorf("recursive loop requires one iterable")
 			}
@@ -209,9 +197,18 @@ func (e *evaluator) execForItems(n *forNode, iterVal Value, depth int64) error {
 		}))
 	}
 
+	var child *scope
 	for i, item := range items {
-		child := newScope(e.scope)
-		child.set("loop", loop)
+		if child == nil || child.captured {
+			child = newScope(e.scope)
+		} else {
+			clear(child.vars)
+		}
+		child.loop = &loop
+		loop.index = i
+		if i > 0 && loop.dict.IsDict() {
+			loop.update()
+		}
 		// Set loop variable(s).
 		if n.keyVar != "" {
 			// Destructuring: for key, val in items
@@ -225,35 +222,6 @@ func (e *evaluator) execForItems(n *forNode, iterVal Value, depth int64) error {
 		} else {
 			child.set(n.valVar, item)
 		}
-
-		// Update loop object for this iteration.
-		idx := int64(i)
-		ld.Data["index"] = NewInt(idx + 1)
-		ld.Data["index0"] = NewInt(idx)
-		ld.Data["revindex"] = NewInt(total - idx)
-		ld.Data["revindex0"] = NewInt(total - idx - 1)
-		ld.Data["first"] = NewBool(i == 0)
-		ld.Data["last"] = NewBool(i == len(items)-1)
-
-		if i > 0 {
-			ld.Data["previtem"] = items[i-1]
-		} else {
-			ld.Data["previtem"] = Undefined()
-		}
-		if i < len(items)-1 {
-			ld.Data["nextitem"] = items[i+1]
-		} else {
-			ld.Data["nextitem"] = Undefined()
-		}
-
-		// cycle function — capture idx by value for closure correctness.
-		cycleIdx := idx
-		ld.Data["cycle"] = NewCallable("loop.cycle", func(args []Value, kwargs map[string]Value) (Value, error) {
-			if len(args) == 0 {
-				return Undefined(), nil
-			}
-			return args[int(cycleIdx)%len(args)], nil
-		})
 
 		old := e.scope
 		e.scope = child
@@ -273,6 +241,94 @@ func (e *evaluator) execForItems(n *forNode, iterVal Value, depth int64) error {
 	}
 
 	return nil
+}
+
+// Direct attributes need only the current position. Materialize the shared
+// dictionary when a template passes loop around or indexes it dynamically.
+type loopState struct {
+	items   []Value
+	index   int
+	depth   int64
+	dict    Value
+	changed Value
+}
+
+func (l *loopState) value() Value {
+	if l.dict.IsUndefined() {
+		l.dict = newDict(13)
+		d := l.dict.AsDict()
+		d.Set("length", NewInt(int64(len(l.items))))
+		d.Set("depth", NewInt(l.depth+1))
+		d.Set("depth0", NewInt(l.depth))
+		d.Set("changed", l.changedFunc())
+		l.update()
+	}
+	return l.dict
+}
+
+func (l *loopState) changedFunc() Value {
+	if l.changed.IsUndefined() {
+		var previous Value
+		l.changed = NewCallable("loop.changed", func(args []Value, kwargs map[string]Value) (Value, error) {
+			current := NewList(args)
+			changed := !current.Equals(previous)
+			previous = current
+			return NewBool(changed), nil
+		})
+	}
+	return l.changed
+}
+
+func (l *loopState) update() {
+	d := l.dict.AsDict()
+	for _, name := range [...]string{"index", "index0", "revindex", "revindex0", "first", "last", "previtem", "nextitem", "cycle"} {
+		d.Data[name], _ = l.attribute(name)
+	}
+}
+
+func (l *loopState) attribute(name string) (Value, bool) {
+	i, total := l.index, len(l.items)
+	switch name {
+	case "length":
+		return NewInt(int64(total)), true
+	case "depth":
+		return NewInt(l.depth + 1), true
+	case "depth0":
+		return NewInt(l.depth), true
+	case "index":
+		return NewInt(int64(i + 1)), true
+	case "index0":
+		return NewInt(int64(i)), true
+	case "revindex":
+		return NewInt(int64(total - i)), true
+	case "revindex0":
+		return NewInt(int64(total - i - 1)), true
+	case "first":
+		return NewBool(i == 0), true
+	case "last":
+		return NewBool(i == total-1), true
+	case "previtem":
+		if i > 0 {
+			return l.items[i-1], true
+		}
+		return Undefined(), true
+	case "nextitem":
+		if i+1 < total {
+			return l.items[i+1], true
+		}
+		return Undefined(), true
+	case "changed":
+		return l.changedFunc(), true
+	case "cycle":
+		return NewCallable("loop.cycle", func(args []Value, kwargs map[string]Value) (Value, error) {
+			if len(args) == 0 {
+				return Undefined(), nil
+			}
+			return args[i%len(args)], nil
+		}), true
+	default:
+		return Undefined(), false
+	}
 }
 
 func bindLoopItem(child *scope, n *forNode, item Value) {
@@ -328,7 +384,7 @@ func (e *evaluator) execMacro(n *macroNode) error {
 	// Capture the macro body and params.
 	params := n.params
 	body := n.body
-	parentScope := e.scope
+	parentScope := e.scope.capture()
 
 	fn := newOrderedCallable(n.name, func(args []Value, kwargs Dict) (Value, error) {
 		if len(args) > len(params) && !n.acceptsVarargs {
@@ -402,7 +458,7 @@ func (e *evaluator) execCall(n *callNode) error {
 	// Create a caller callable that renders the body.
 	callerArgs := n.callerArgs
 	body := n.body
-	parentScope := e.scope
+	parentScope := e.scope.capture()
 
 	caller := NewCallable("caller", func(args []Value, kwargs map[string]Value) (Value, error) {
 		child := newScope(parentScope)
@@ -590,6 +646,13 @@ func (e *evaluator) evalExpr(ex expr) (Value, error) {
 }
 
 func (e *evaluator) evalAttr(n *attrExpr) (Value, error) {
+	if loop := e.scope.loop; loop != nil && loop.dict.IsUndefined() {
+		if name, ok := n.obj.(*nameExpr); ok && name.name == "loop" {
+			if v, ok := loop.attribute(n.attr); ok {
+				return v, nil
+			}
+		}
+	}
 	obj, err := e.evalExpr(n.obj)
 	if err != nil {
 		return Undefined(), err
