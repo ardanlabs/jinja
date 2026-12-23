@@ -329,19 +329,21 @@ func (e *evaluator) execMacro(n *macroNode) error {
 	params := n.params
 	body := n.body
 	parentScope := e.scope
-	acceptsKwargs := referencesName("kwargs", body...)
 
-	fn := NewCallable(n.name, func(args []Value, kwargs map[string]Value) (Value, error) {
+	fn := newOrderedCallable(n.name, func(args []Value, kwargs Dict) (Value, error) {
+		if len(args) > len(params) && !n.acceptsVarargs {
+			return Undefined(), fmt.Errorf("macro %s: expected at most %d positional arguments, got %d", n.name, len(params), len(args))
+		}
 		child := newScope(parentScope)
 
 		// Bind positional args.
 		for i, param := range params {
 			if i < len(args) {
-				if _, duplicate := kwargs[param.name]; duplicate {
+				if kwargs.Has(param.name) {
 					return Undefined(), fmt.Errorf("macro %s: multiple values for argument %q", n.name, param.name)
 				}
 				child.set(param.name, args[i])
-			} else if v, ok := kwargs[param.name]; ok {
+			} else if v, ok := kwargs.Get(param.name); ok {
 				child.set(param.name, v)
 			} else if param.defaultVal != nil {
 				defEval := evaluator{scope: child, builtins: e.builtins}
@@ -354,23 +356,30 @@ func (e *evaluator) execMacro(n *macroNode) error {
 				child.set(param.name, Undefined())
 			}
 		}
-		extra := NewDict()
-		for key, value := range kwargs {
-			if _, bound := child.vars[key]; !bound {
-				if !acceptsKwargs && key != "caller" {
-					return Undefined(), fmt.Errorf("macro %s: unexpected keyword argument %q", n.name, key)
-				}
-				extra.AsDict().Set(key, value)
-			}
+		var extra Value
+		if n.acceptsKwargs {
+			extra = NewDict()
 		}
-		varargs := NewList(args[min(len(args), len(params)):])
-		varargs.AsList().tuple = true
-		child.set("varargs", varargs)
-		child.set("kwargs", extra)
-
-		// Set caller if available.
-		if caller, ok := kwargs["caller"]; ok {
-			child.set("caller", caller)
+		for _, key := range kwargs.Keys {
+			if _, bound := child.vars[key]; bound {
+				continue
+			}
+			if key == "caller" {
+				child.set(key, kwargs.Data[key])
+				continue
+			}
+			if !n.acceptsKwargs {
+				return Undefined(), fmt.Errorf("macro %s: unexpected keyword argument %q", n.name, key)
+			}
+			extra.AsDict().Set(key, kwargs.Data[key])
+		}
+		if n.acceptsKwargs {
+			child.set("kwargs", extra)
+		}
+		if n.acceptsVarargs {
+			varargs := NewList(args[min(len(args), len(params)):])
+			varargs.AsList().tuple = true
+			child.set("varargs", varargs)
 		}
 
 		macroEval := evaluator{
@@ -433,18 +442,18 @@ func (e *evaluator) execCall(n *callNode) error {
 			args = append(args, av)
 		}
 
-		kwargs, _, err := e.evalKeywordArgs(callEx.kwargs)
+		kwargs, err := e.evalKeywordArgs(callEx.kwargs)
 		if err != nil {
 			return err
 		}
-		if kwargs == nil {
-			kwargs = make(map[string]Value)
+		if kwargs.Data == nil {
+			kwargs.Data = make(map[string]Value)
 		}
-		if _, ok := kwargs["caller"]; !ok {
-			kwargs["caller"] = caller
+		if !kwargs.Has("caller") {
+			kwargs.Set("caller", caller)
 		}
 
-		result, err := fn.AsCallable().Fn(args, kwargs)
+		result, err := fn.call(args, kwargs)
 		if err != nil {
 			return err
 		}
@@ -461,7 +470,7 @@ func (e *evaluator) execCall(n *callNode) error {
 		return fmt.Errorf("call: expression is not callable")
 	}
 
-	result, err := fn.AsCallable().Fn(nil, map[string]Value{"caller": caller})
+	result, err := fn.call(nil, Dict{Keys: []string{"caller"}, Data: map[string]Value{"caller": caller}})
 	if err != nil {
 		return err
 	}
@@ -963,9 +972,13 @@ func (e *evaluator) evalBinary(n *binExpr) (Value, error) {
 	case "*":
 		return mulValues(left, right)
 	case "/":
-		return divValues(left, right), nil
+		divisor := toFloat64(right)
+		if divisor == 0 {
+			return Undefined(), errors.New("division by zero")
+		}
+		return NewFloat(toFloat64(left) / divisor), nil
 	case "//":
-		return floorDivValues(left, right), nil
+		return floorDivValues(left, right)
 	case "%":
 		if left.IsString() {
 			var args []any
@@ -1004,7 +1017,7 @@ func (e *evaluator) evalBinary(n *binExpr) (Value, error) {
 			}
 			return NewString(fmt.Sprintf(left.AsString(), args...)), nil
 		}
-		return modValues(left, right), nil
+		return modValues(left, right)
 	case "**":
 		return powValues(left, right), nil
 	case "~":
@@ -1075,55 +1088,42 @@ func (e *evaluator) evalCallExpr(n *callExpr) (Value, error) {
 		args[i] = v
 	}
 
-	kwargs, keys, err := e.evalKeywordArgs(n.kwargs)
+	kwargs, err := e.evalKeywordArgs(n.kwargs)
 	if err != nil {
 		return Undefined(), err
 	}
 
-	if fn.AsCallable().Name == "dict" {
-		value, err := fn.AsCallable().Fn(args, nil)
-		if err != nil {
-			return Undefined(), err
-		}
-		for _, key := range keys {
-			value.AsDict().Set(key, kwargs[key])
-		}
-		return value, nil
-	}
-	return fn.AsCallable().Fn(args, kwargs)
+	return fn.call(args, kwargs)
 }
 
-func (e *evaluator) evalKeywordArgs(keywords []kwarg) (map[string]Value, []string, error) {
+func (e *evaluator) evalKeywordArgs(keywords []kwarg) (Dict, error) {
 	if len(keywords) == 0 {
-		return nil, nil, nil
+		return Dict{}, nil
 	}
-	kwargs := make(map[string]Value, len(keywords))
-	var keys []string
+	kwargs := Dict{Keys: make([]string, 0, len(keywords)), Data: make(map[string]Value, len(keywords))}
 	for _, kw := range keywords {
 		v, err := e.evalExpr(kw.value)
 		if err != nil {
-			return nil, nil, err
+			return Dict{}, err
 		}
 		if kw.name != "" {
-			if _, exists := kwargs[kw.name]; exists {
-				return nil, nil, fmt.Errorf("duplicate keyword argument: %s", kw.name)
+			if kwargs.Has(kw.name) {
+				return Dict{}, fmt.Errorf("duplicate keyword argument: %s", kw.name)
 			}
-			kwargs[kw.name] = v
-			keys = append(keys, kw.name)
+			kwargs.Set(kw.name, v)
 			continue
 		}
 		if !v.IsDict() {
-			return nil, nil, fmt.Errorf("keyword argument expansion requires a mapping")
+			return Dict{}, errors.New("keyword argument expansion requires a mapping")
 		}
 		for _, key := range v.AsDict().Keys {
-			if _, exists := kwargs[key]; exists {
-				return nil, nil, fmt.Errorf("duplicate keyword argument: %s", key)
+			if kwargs.Has(key) {
+				return Dict{}, fmt.Errorf("duplicate keyword argument: %s", key)
 			}
-			kwargs[key] = v.AsDict().Data[key]
-			keys = append(keys, key)
+			kwargs.Set(key, v.AsDict().Data[key])
 		}
 	}
-	return kwargs, keys, nil
+	return kwargs, nil
 }
 
 func callableName(ex expr) string {
@@ -1173,12 +1173,12 @@ func (e *evaluator) evalFilter(n *filterExpr) (Value, error) {
 		args[i+1] = v
 	}
 
-	kwargs, _, err := e.evalKeywordArgs(n.kwargs)
+	kwargs, err := e.evalKeywordArgs(n.kwargs)
 	if err != nil {
 		return Undefined(), err
 	}
 
-	return filterVal.AsCallable().Fn(args, kwargs)
+	return filterVal.call(args, kwargs)
 }
 
 func (e *evaluator) evalTestExpr(n *testExpr) (Value, error) {
@@ -1285,26 +1285,27 @@ func (e *evaluator) stringMethod(obj Value, method string) (Value, error) {
 			if len(args) == 0 {
 				return Undefined(), fmt.Errorf("%s requires an argument", method)
 			}
-			runes := []rune(s)
-			start, end := 0, len(runes)
-			if len(args) > 1 && !args[1].IsNone() {
-				start = int(toInt64(args[1]))
-				if start < 0 {
-					start += len(runes)
+			part, start, valid := s, 0, true
+			if len(args) > 1 {
+				runes := []rune(s)
+				end := len(runes)
+				if !args[1].IsNone() {
+					start = int(toInt64(args[1]))
+					if start < 0 {
+						start = max(start+len(runes), 0)
+					}
 				}
-				start = max(start, 0)
-			}
-			if len(args) > 2 && !args[2].IsNone() {
-				end = int(toInt64(args[2]))
-				if end < 0 {
-					end += len(runes)
+				if len(args) > 2 && !args[2].IsNone() {
+					end = int(toInt64(args[2]))
+					if end < 0 {
+						end += len(runes)
+					}
+					end = min(max(end, 0), len(runes))
 				}
-				end = min(max(end, 0), len(runes))
-			}
-			valid := start <= end
-			part := ""
-			if valid {
-				part = string(runes[start:end])
+				valid = start <= end
+				if valid {
+					part = string(runes[start:end])
+				}
 			}
 			switch method {
 			case "startswith", "endswith":
@@ -1445,7 +1446,11 @@ func (e *evaluator) listMethod(obj Value, method string) (Value, error) {
 			if len(args) < 2 {
 				return None(), nil
 			}
-			idx := min(max(int(toInt64(args[0])), 0), list.Len())
+			idx := int(toInt64(args[0]))
+			if idx < 0 {
+				idx += list.Len()
+			}
+			idx = min(max(idx, 0), list.Len())
 			list.Items = append(list.Items, Undefined())
 			copy(list.Items[idx+1:], list.Items[idx:])
 			list.Items[idx] = args[1]
@@ -1615,46 +1620,44 @@ func mulValues(a, b Value) (Value, error) {
 	return NewInt(toInt64(a) * toInt64(b)), nil
 }
 
-func divValues(a, b Value) Value {
-	bf := toFloat64(b)
-	if bf == 0 {
-		return NewFloat(0)
-	}
-	return NewFloat(toFloat64(a) / bf)
-}
-
-func floorDivValues(a, b Value) Value {
+func floorDivValues(a, b Value) (Value, error) {
 	if a.IsFloat() || b.IsFloat() {
 		dividend, divisor := toFloat64(a), toFloat64(b)
+		if divisor == 0 {
+			return Undefined(), errors.New("floor division by zero")
+		}
 		remainder := math.Mod(dividend, divisor)
 		quotient := (dividend - remainder) / divisor
 		if remainder != 0 && math.Signbit(remainder) != math.Signbit(divisor) {
 			quotient--
 		}
 		if quotient == 0 {
-			return NewFloat(math.Copysign(0, dividend/divisor))
+			return NewFloat(math.Copysign(0, dividend/divisor)), nil
 		}
 		floor := math.Floor(quotient)
 		if quotient-floor > 0.5 {
 			floor++
 		}
-		return NewFloat(floor)
+		return NewFloat(floor), nil
 	}
 	bi := toInt64(b)
 	if bi == 0 {
-		return NewInt(0)
+		return Undefined(), errors.New("floor division by zero")
 	}
 	ai := toInt64(a)
 	quotient := ai / bi
 	if ai%bi != 0 && (ai < 0) != (bi < 0) {
 		quotient--
 	}
-	return NewInt(quotient)
+	return NewInt(quotient), nil
 }
 
-func modValues(a, b Value) Value {
+func modValues(a, b Value) (Value, error) {
 	if a.IsFloat() || b.IsFloat() {
 		divisor := toFloat64(b)
+		if divisor == 0 {
+			return Undefined(), errors.New("modulo by zero")
+		}
 		remainder := math.Mod(toFloat64(a), divisor)
 		if remainder != 0 && math.Signbit(remainder) != math.Signbit(divisor) {
 			remainder += divisor
@@ -1662,17 +1665,17 @@ func modValues(a, b Value) Value {
 		if remainder == 0 {
 			remainder = math.Copysign(0, divisor)
 		}
-		return NewFloat(remainder)
+		return NewFloat(remainder), nil
 	}
 	bi := toInt64(b)
 	if bi == 0 {
-		return NewInt(0)
+		return Undefined(), errors.New("modulo by zero")
 	}
 	remainder := toInt64(a) % bi
 	if remainder != 0 && (remainder < 0) != (bi < 0) {
 		remainder += bi
 	}
-	return NewInt(remainder)
+	return NewInt(remainder), nil
 }
 
 func powValues(a, b Value) Value {

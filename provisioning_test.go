@@ -216,6 +216,18 @@ func TestNetworkProvisioning(t *testing.T) {
 		},
 		{Name: "macro accepts kwargs referenced in inactive branch", Source: `{% macro m() %}{% if false %}{{ kwargs }}{% endif %}ok{% endmacro %}{{ m(extra=true) }}`},
 		{Name: "macro keyword name in string does not enable kwargs", Source: `{% macro m() %}{{ 'kwargs' }}{% endmacro %}{{ m(extra=true) }}`, WantErr: true},
+		{Name: "macro shadows dict", Source: `{% macro dict(x) %}{{ x }}{% endmacro %}{{ dict(x=42) }}`},
+		{Name: "macro explicit special parameters", Source: `{% macro m(kwargs, varargs) %}{{ kwargs }}:{{ varargs }}{% endmacro %}{{ m(42, 99) }}`},
+		{Name: "macro rejects extra positional arguments", Source: `{% macro m(x) %}{{ x }}{% endmacro %}{{ m(1, 2) }}`, WantErr: true},
+		{Name: "macro accepts varargs in inactive branch", Source: `{% macro m() %}{% if false %}{{ varargs }}{% endif %}ok{% endmacro %}{{ m(1) }}`},
+		{Name: "macro call keeps caller separate", Source: `{% macro m() %}{{ caller() }}:{{ kwargs|join(',') }}{% endmacro %}{% call m(z=1, a=2) %}ok{% endcall %}`},
+		{Name: "sort stable ignoring case", Source: `{% set a = ['B','a','A'] %}{{ a|sort }}:{{ a|sort(true) }}:{{ a|sort(case_sensitive=true) }}:{{ a }}`},
+		{Name: "positional sort attribute", Source: `{{ [{'id':'B'}, {'id':'a'}]|sort(false, false, 'id')|join(attribute='id') }}`},
+		{Name: "division by zero", Source: `{{ 1 / 0 }}`, WantErr: true},
+		{Name: "integer floor division by zero", Source: `{{ 1 // 0 }}`, WantErr: true},
+		{Name: "float floor division by zero", Source: `{{ 1 // -0.0 }}`, WantErr: true},
+		{Name: "integer modulo by zero", Source: `{{ 1 % 0 }}`, WantErr: true},
+		{Name: "float modulo by zero", Source: `{{ 1.0 % 0 }}`, WantErr: true},
 		{Name: "mixed integer and float percent formatting", Source: `{{ '%02d/%.2f/%+04d/%%' % (7.9, 2.75, -3.8) }}`},
 	}
 	for i := range cases {

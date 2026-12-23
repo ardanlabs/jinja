@@ -5,10 +5,10 @@ package jinja
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"math"
 	"reflect"
 	"slices"
-	"sort"
 	"strings"
 )
 
@@ -33,7 +33,7 @@ const (
 
 // Value is a tagged union over JSON-like types used throughout the template
 // engine. The v field holds one of: bool, int64, float64, string, *List,
-// *Dict, or Callable.
+// *Dict, Callable, or orderedCallable.
 type Value struct {
 	kind Kind
 	v    any
@@ -79,7 +79,15 @@ func NewList(items []Value) Value {
 
 // NewDict returns an empty dict value.
 func NewDict() Value {
-	return Value{kind: KindDict, v: &Dict{Data: make(map[string]Value)}}
+	return newDict(0)
+}
+
+func newDict(size int) Value {
+	d := &Dict{Data: make(map[string]Value, size)}
+	if size > 0 {
+		d.Keys = make([]string, 0, size)
+	}
+	return Value{kind: KindDict, v: d}
 }
 
 // NewCallable returns a callable value.
@@ -167,6 +175,11 @@ func (v Value) AsDict() *Dict { return v.v.(*Dict) }
 
 // AsCallable returns the *Callable held by v. It panics if v is not callable.
 func (v Value) AsCallable() *Callable {
+	if c, ok := v.v.(orderedCallable); ok {
+		return &Callable{Name: c.name, Fn: func(args []Value, kwargs map[string]Value) (Value, error) {
+			return c.fn(args, Dict{Keys: slices.Sorted(maps.Keys(kwargs)), Data: kwargs})
+		}}
+	}
 	c := v.v.(Callable)
 	return &c
 }
@@ -248,8 +261,7 @@ func (v Value) string(ancestors []any) string {
 		return b.String()
 
 	case KindCallable:
-		c := v.v.(Callable)
-		return fmt.Sprintf("<callable %s>", c.Name)
+		return fmt.Sprintf("<callable %s>", v.AsCallable().Name)
 	}
 
 	return "Undefined"
@@ -286,6 +298,25 @@ func reprString(s string) string {
 // Equals reports whether v and other hold the same value. Numeric values
 // compare across integer, float, and boolean types without rounding integers.
 func (v Value) Equals(other Value) bool {
+	return v.equals(other, nil)
+}
+
+// A repeated pair closes a cycle. The outer comparison still checks siblings.
+type comparison struct {
+	left, right any
+	parent      *comparison
+}
+
+func (c *comparison) contains(left, right any) bool {
+	for ; c != nil; c = c.parent {
+		if c.left == left && c.right == right {
+			return true
+		}
+	}
+	return false
+}
+
+func (v Value) equals(other Value, path *comparison) bool {
 	if v.kind != other.kind {
 		if !(v.IsNumber() || v.IsBool()) || !(other.IsNumber() || other.IsBool()) {
 			return false
@@ -327,14 +358,15 @@ func (v Value) Equals(other Value) bool {
 		if a.tuple != b.tuple {
 			return false
 		}
-		if a == b {
+		if a == b || path.contains(a, b) {
 			return true
 		}
 		if a.Len() != b.Len() {
 			return false
 		}
+		pair := comparison{a, b, path}
 		for i := range a.Items {
-			if !a.Items[i].Equals(b.Items[i]) {
+			if !a.Items[i].equals(b.Items[i], &pair) {
 				return false
 			}
 		}
@@ -343,18 +375,19 @@ func (v Value) Equals(other Value) bool {
 	case KindDict:
 		a := v.v.(*Dict)
 		b := other.v.(*Dict)
-		if a == b {
+		if a == b || path.contains(a, b) {
 			return true
 		}
 		if a.Len() != b.Len() {
 			return false
 		}
+		pair := comparison{a, b, path}
 		for _, key := range a.Keys {
 			bv, ok := b.Get(key)
 			if !ok {
 				return false
 			}
-			if !a.Data[key].Equals(bv) {
+			if !a.Data[key].equals(bv, &pair) {
 				return false
 			}
 		}
@@ -432,6 +465,24 @@ type Callable struct {
 	Fn   func(args []Value, kwargs map[string]Value) (Value, error)
 }
 
+// Macros and mapping constructors need source order. Public callables keep
+// their map-based API, including when their name shadows a built-in.
+type orderedCallable struct {
+	name string
+	fn   func([]Value, Dict) (Value, error)
+}
+
+func newOrderedCallable(name string, fn func([]Value, Dict) (Value, error)) Value {
+	return Value{kind: KindCallable, v: orderedCallable{name, fn}}
+}
+
+func (v Value) call(args []Value, kwargs Dict) (Value, error) {
+	if c, ok := v.v.(orderedCallable); ok {
+		return c.fn(args, kwargs)
+	}
+	return v.v.(Callable).Fn(args, kwargs.Data)
+}
+
 // =============================================================================
 
 // FromGoValue converts a plain Go value to a Value. Supported source types
@@ -489,18 +540,13 @@ func FromGoValue(v any) Value {
 		return NewList(items)
 
 	case map[string]any:
-		d := NewDict()
+		d := newDict(len(val))
 		dict := d.AsDict()
-
-		keys := make([]string, 0, len(val))
-		for k := range val {
-			keys = append(keys, k)
+		for k, item := range val {
+			dict.Keys = append(dict.Keys, k)
+			dict.Data[k] = FromGoValue(item)
 		}
-		sort.Strings(keys)
-
-		for _, k := range keys {
-			dict.Set(k, FromGoValue(val[k]))
-		}
+		slices.Sort(dict.Keys)
 		return d
 	}
 
@@ -519,20 +565,15 @@ func FromGoValue(v any) Value {
 
 	case reflect.Map:
 		if rv.Type().Key().Kind() == reflect.String {
-			d := NewDict()
+			d := newDict(rv.Len())
 			dict := d.AsDict()
 			iter := rv.MapRange()
-			keys := make([]string, 0, rv.Len())
-			vals := make(map[string]any, rv.Len())
 			for iter.Next() {
 				k := iter.Key().String()
-				keys = append(keys, k)
-				vals[k] = iter.Value().Interface()
+				dict.Keys = append(dict.Keys, k)
+				dict.Data[k] = FromGoValue(iter.Value().Interface())
 			}
-			sort.Strings(keys)
-			for _, k := range keys {
-				dict.Set(k, FromGoValue(vals[k]))
-			}
+			slices.Sort(dict.Keys)
 			return d
 		}
 	}

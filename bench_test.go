@@ -1,6 +1,7 @@
 package jinja_test
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/ardanlabs/jinja"
@@ -32,6 +33,26 @@ func BenchmarkRender_Simple(b *testing.B) {
 		if _, err := tmpl.Render(data); err != nil {
 			b.Fatal(err)
 		}
+	}
+}
+
+// =============================================================================
+// Long messages exercise the string checks used by Qwen chat templates.
+
+func BenchmarkRender_LongMessage(b *testing.B) {
+	data := map[string]any{"content": strings.Repeat("x", 64<<10)}
+	for _, method := range []string{"startswith", "endswith", "find", "count"} {
+		b.Run(method, func(b *testing.B) {
+			tmpl, err := jinja.Compile("{{ content." + method + "('<tool_response>') }}")
+			if err != nil {
+				b.Fatal(err)
+			}
+			for b.Loop() {
+				if _, err := tmpl.Render(data); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
 	}
 }
 
