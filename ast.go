@@ -81,12 +81,14 @@ type macroParam struct {
 
 // macroNode represents a macro definition.
 type macroNode struct {
-	name   string
-	params []macroParam
-	body   []node
+	name           string
+	params         []macroParam
+	body           []node
+	acceptsKwargs  bool
+	acceptsVarargs bool
 }
 
-func (n *macroNode) nodeType() string { return "macro" }
+func (m *macroNode) nodeType() string { return "macro" }
 
 // callNode represents {% call(args) macro_expr %} body {% endcall %}.
 type callNode struct {
@@ -253,87 +255,97 @@ type dictExpr struct {
 func (n *dictExpr) nodeType() string { return "dict" }
 func (n *dictExpr) exprNode()        {}
 
-// referencesName finds variable references, including those in inactive branches.
-// Literal text, attribute names, and nested macro bodies are not references in
-// the enclosing macro's scope.
-func referencesName(name string, nodes ...node) bool {
+// Find implicit macro arguments even in inactive branches, without descending
+// into nested macros or treating attribute names as variable references.
+func (m *macroNode) scanBody(nodes []node) {
 	for _, n := range nodes {
-		var children []node
-		switch n := n.(type) {
-		case *nameExpr:
-			if n.name == name {
-				return true
-			}
-		case *outputNode:
-			children = append(children, n.expression)
-		case *ifNode:
-			for _, branch := range n.branches {
-				children = append(children, branch.condition)
-				children = append(children, branch.body...)
-			}
-		case *forNode:
-			children = append(children, n.iter, n.filterExpr)
-			children = append(children, n.body...)
-			children = append(children, n.elseBody...)
-		case *setNode:
-			children = append(children, n.value)
-		case *setBlockNode:
-			children = append(children, n.body...)
-		case *callNode:
-			children = append(children, n.expr)
-			children = append(children, n.body...)
-		case *filterBlockNode:
-			children = append(children, n.filter)
-			children = append(children, n.body...)
-		case *attrExpr:
-			children = append(children, n.obj)
-		case *itemExpr:
-			children = append(children, n.obj, n.key)
-		case *sliceExpr:
-			children = append(children, n.obj, n.start, n.stop, n.step)
-		case *unaryExpr:
-			children = append(children, n.operand)
-		case *binExpr:
-			children = append(children, n.left, n.right)
-		case *compareExpr:
-			for _, operand := range n.operands {
-				children = append(children, operand)
-			}
-		case *condExpr:
-			children = append(children, n.condition, n.trueExpr, n.falseExpr)
-		case *callExpr:
-			children = append(children, n.fn)
-			for _, arg := range n.args {
-				children = append(children, arg)
-			}
-			for _, kw := range n.kwargs {
-				children = append(children, kw.value)
-			}
-		case *filterExpr:
-			children = append(children, n.expr)
-			for _, arg := range n.args {
-				children = append(children, arg)
-			}
-			for _, kw := range n.kwargs {
-				children = append(children, kw.value)
-			}
-		case *testExpr:
-			children = append(children, n.expr)
-			for _, arg := range n.args {
-				children = append(children, arg)
-			}
-		case *listExpr:
-			for _, item := range n.items {
-				children = append(children, item)
-			}
-		case *dictExpr:
-			for _, pair := range n.pairs {
-				children = append(children, pair.key, pair.value)
-			}
+		m.scanArguments(n)
+	}
+}
+
+func (m *macroNode) scanArguments(n node) {
+	switch n := n.(type) {
+	case *nameExpr:
+		switch n.name {
+		case "kwargs":
+			m.acceptsKwargs = true
+		case "varargs":
+			m.acceptsVarargs = true
 		}
-		if referencesName(name, children...) {
-			return true
+	case *outputNode:
+		m.scanArguments(n.expression)
+	case *ifNode:
+		for _, branch := range n.branches {
+			m.scanArguments(branch.condition)
+			m.scanBody(branch.body)
+		}
+	case *forNode:
+		m.scanArguments(n.iter)
+		m.scanArguments(n.filterExpr)
+		m.scanBody(n.body)
+		m.scanBody(n.elseBody)
+	case *setNode:
+		m.scanArguments(n.value)
+	case *setBlockNode:
+		m.scanBody(n.body)
+	case *callNode:
+		m.scanArguments(n.expr)
+		m.scanBody(n.body)
+	case *filterBlockNode:
+		m.scanArguments(n.filter)
+		m.scanBody(n.body)
+	case *attrExpr:
+		m.scanArguments(n.obj)
+	case *itemExpr:
+		m.scanArguments(n.obj)
+		m.scanArguments(n.key)
+	case *sliceExpr:
+		m.scanArguments(n.obj)
+		m.scanArguments(n.start)
+		m.scanArguments(n.stop)
+		m.scanArguments(n.step)
+	case *unaryExpr:
+		m.scanArguments(n.operand)
+	case *binExpr:
+		m.scanArguments(n.left)
+		m.scanArguments(n.right)
+	case *compareExpr:
+		for _, operand := range n.operands {
+			m.scanArguments(operand)
+		}
+	case *condExpr:
+		m.scanArguments(n.condition)
+		m.scanArguments(n.trueExpr)
+		m.scanArguments(n.falseExpr)
+	case *callExpr:
+		m.scanArguments(n.fn)
+		for _, arg := range n.args {
+			m.scanArguments(arg)
+		}
+		for _, kw := range n.kwargs {
+			m.scanArguments(kw.value)
+		}
+	case *filterExpr:
+		m.scanArguments(n.expr)
+		for _, arg := range n.args {
+			m.scanArguments(arg)
+		}
+		for _, kw := range n.kwargs {
+			m.scanArguments(kw.value)
+		}
+	case *testExpr:
+		m.scanArguments(n.expr)
+		for _, arg := range n.args {
+			m.scanArguments(arg)
+		}
+	case *listExpr:
+		for _, item := range n.items {
+			m.scanArguments(item)
+		}
+	case *dictExpr:
+		for _, pair := range n.pairs {
+			m.scanArguments(pair.key)
+			m.scanArguments(pair.value)
 		}
 	}
-	return false
 }

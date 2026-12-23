@@ -1444,7 +1444,17 @@ func (p *templateParser) parseMacro() (*macroNode, error) {
 	}
 	p.advance()
 
-	return &macroNode{name: name, params: params, body: body}, nil
+	m := macroNode{name: name, params: params, body: body}
+	m.scanBody(body)
+	for _, param := range params {
+		switch param.name {
+		case "kwargs":
+			m.acceptsKwargs = false
+		case "varargs":
+			m.acceptsVarargs = false
+		}
+	}
+	return &m, nil
 }
 
 func (p *templateParser) parseCall() (*callNode, error) {

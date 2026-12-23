@@ -63,6 +63,10 @@ func TestNumericEquality(t *testing.T) {
 		{"nan and itself", `{{ nan == nan }}`, "False"},
 		{"integer and infinity", `{{ min_int == inf }}`, "False"},
 		{"float infinity", `{{ inf == inf }}`, "True"},
+		{"unique mixed numbers", `{{ [true,1,1.0,0.0,false,0,1.5,1.5,'1']|unique }}`, "[True, 0.0, 1.5, '1']"},
+		{"unique large integers", `{{ [9007199254740993,9007199254740992.0,9007199254740992]|unique|length }}`, "2"},
+		{"unique integer boundaries", `{{ [min_int,-9223372036854775808.0,9223372036854775808.0,9223372036854775807]|unique|length }}`, "3"},
+		{"unique nonfinite floats", `{{ [nan,nan,inf,inf,-inf,-inf]|unique|length }}`, "4"},
 		// sameas tests identity, not numeric equality.
 		{"integer and float are not identical", `{{ 1 is sameas(1.0) }}`, "False"},
 		{"true and integer are not identical", `{{ true is sameas(1) }}`, "False"},
@@ -242,6 +246,11 @@ func TestSelectionFilters(t *testing.T) {
 		{"reject test argument", `{{ [0, 1, 2] | reject('equalto', 2) | list }}`, "[0, 1]"},
 		{"selectattr test argument", `{{ rows | selectattr('enabled', 'equalto', false) | map(attribute='id') | list }}`, "[2]"},
 		{"rejectattr test argument", `{{ rows | rejectattr('enabled', 'equalto', false) | map(attribute='id') | list }}`, "[1, 3]"},
+		{"unique original spelling", `{{ ['Été','été','A','a','B']|unique|join(',') }}`, "Été,A,B"},
+		{"unique nested attribute", `{{ [{'p':{'id':'B'}}, {'p':{'id':'b'}}, {}, {'p':{'id':none}}, {}]|unique(attribute='p.id') }}`, "[{'p': {'id': 'B'}}, {}, {'p': {'id': None}}]"},
+		{"unique structural keys", `{{ [[1], [1.0], {'n':true}, {'n':1}, [2]]|unique }}`, "[[1], {'n': True}, [2]]"},
+		{"unique callable keys", `{{ [range, range, dict, dict]|unique|length }}`, "4"},
+		{"unique result independent", `{% set a = [3,1,2] %}{% set b = a|unique %}{% set _ = b.pop(0) %}{{ a }}:{{ b }}`, "[3, 1, 2]:[1, 2]"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			tmpl, err := jinja.Compile(tc.source)
@@ -390,6 +399,10 @@ func TestCircularValues(t *testing.T) {
 		{"dictionary list cycle", `{% set d = {} %}{% set a = [d] %}{% set ignored = d.update({'items': a}) %}{{ d }}`, "{'items': [{...}]}", false},
 		{"dictionary self equality", `{% set d = {} %}{% set ignored = d.update({'self': d}) %}{{ d == d }}`, "True", false},
 		{"list self equality", `{% set a = [] %}{% set ignored = a.append(a) %}{{ a == a }}`, "True", false},
+		{"equal list cycles", `{% set a = [] %}{% set b = [] %}{% set _ = a.append(a) %}{% set _ = b.append(b) %}{{ a == b }}`, "True", false},
+		{"difference after list cycle", `{% set a = [] %}{% set b = [] %}{% set _ = a.append(a) %}{% set _ = b.append(b) %}{% set _ = a.append(1) %}{% set _ = b.append(2) %}{{ a == b }} {{ a < b }}`, "False False", false},
+		{"equal dictionary cycles", `{% set a = {} %}{% set b = {} %}{% set _ = a.update({'self': a}) %}{% set _ = b.update({'self': b}) %}{{ a == b }}`, "True", false},
+		{"difference after dictionary cycle", `{% set a = {} %}{% set b = {} %}{% set _ = a.update({'self': a, 'n': 1}) %}{% set _ = b.update({'self': b, 'n': 2}) %}{{ a == b }}`, "False", false},
 		{"circular dictionary json", `{% set d = {} %}{% set ignored = d.update({'self': d}) %}{{ d | tojson }}`, "", true},
 		{"circular list json", `{% set a = [] %}{% set ignored = a.append(a) %}{{ a | tojson }}`, "", true},
 		{"mixed cycle json", `{% set d = {} %}{% set a = [d] %}{% set ignored = d.update({'items': a}) %}{{ a | tojson }}`, "", true},
@@ -462,6 +475,37 @@ func TestForLoop(t *testing.T) {
 
 	if result != "a, b, c" {
 		t.Errorf("expected 'a, b, c', got %q", result)
+	}
+}
+
+func TestLoopState(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		source string
+		want   string
+	}{
+		{"neighbors and reverse positions", `{% for x in [1,2,3] %}{{ loop.previtem|default('-') }}{{ loop.nextitem|default('-') }}:{{ loop.revindex }}{{ loop.revindex0 }};{% endfor %}`, "-2:32;13:21;2-:10;"},
+		{"dynamic access after changed", `{% for x in [1,1,2] %}{% if loop.first %}{{ loop.changed(x) }}{% else %}{{ loop['changed'](x) }}{% endif %}:{{ loop.index }};{% endfor %}`, "True:1;False:2;True:3;"},
+		{"alias across iterations", `{% set ns = namespace() %}{% for x in [1,2] %}{% if loop.first %}{% set ns.outer = loop %}{% endif %}{% for y in [1,2] %}{{ ns.outer.index }}{{ loop.index }};{% endfor %}{% endfor %}`, "11;12;21;22;"},
+		{"saved cycle", `{% set ns = namespace() %}{% for x in [1,2] %}{% if loop.first %}{% set ns.pick = loop.cycle %}{% endif %}{{ loop.cycle('a','b') }}{% endfor %}{{ ns.pick('a','b') }}`, "aba"},
+		{"nested macro captures both scopes", `{% set ns = namespace() %}{% for x in [1,2] %}{% for y in [3,4] %}{% if x == 1 and y == 3 %}{% macro show() %}{{ x }}{{ y }}{% endmacro %}{% set ns.saved = show %}{% endif %}{% endfor %}{% endfor %}{{ ns.saved() }}`, "13"},
+		{"saved caller", `{% set ns = namespace() %}{% macro save() %}{% set ns.saved = caller %}{% endmacro %}{% for x in ['a','b'] %}{% if loop.first %}{% call save() %}{{ x }}{% endcall %}{% endif %}{% endfor %}{{ ns.saved() }}`, "a"},
+		{"assignment before continue", `{% set v = 'outer' %}{% for x in [1,2] %}{% if loop.first %}{% set v = 'inner' %}{% continue %}{% endif %}{{ v }}{% endfor %}`, "outer"},
+		{"shadowed metadata", `{% for x in [1,2] %}{% if loop.first %}{% set loop = {'index': 9} %}{% endif %}{{ loop.index }}{% endfor %}`, "92"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tmpl, err := jinja.Compile(tc.source)
+			if err != nil {
+				t.Fatalf("compile: %v", err)
+			}
+			got, err := tmpl.Render(nil)
+			if err != nil {
+				t.Fatalf("render: %v", err)
+			}
+			if got != tc.want {
+				t.Errorf("got %q, want %q", got, tc.want)
+			}
+		})
 	}
 }
 
@@ -715,6 +759,10 @@ func TestStringMethods(t *testing.T) {
 		{"split", `{{ "a,b,c".split(",") | join("-") }}`, "a-b-c"},
 		{"startswith", `{{ "hello".startswith("hel") }}`, "True"},
 		{"endswith", `{{ "hello".endswith("llo") }}`, "True"},
+		{"unicode find", `{{ '東京NR'.find('NR') }}`, "2"},
+		{"unicode empty count", `{{ '東京NR'.count('') }}`, "5"},
+		{"negative bounds", `{{ '東京NR'.startswith('京', -3) }} {{ '東京NR'.endswith('京', 0, -2) }}`, "True True"},
+		{"empty pattern beyond end", `{{ '東京'.find('', 3) }} {{ '東京'.count('', 3) }}`, "-1 0"},
 		{"upper", `{{ "hello".upper() }}`, "HELLO"},
 		{"lower", `{{ "HELLO".lower() }}`, "hello"},
 		{"replace", `{{ "hello world".replace("world", "jinja") }}`, "hello jinja"},
@@ -738,22 +786,86 @@ func TestStringMethods(t *testing.T) {
 }
 
 func TestDictMethods(t *testing.T) {
-	source := `{%- for key, value in data.items() -%}{{ key }}={{ value }} {% endfor -%}`
+	source := `{%- for key, value in data.items() -%}{{ key }}={{ value }}{% if not loop.last %},{% endif %}{% endfor -%}`
 	tmpl, err := jinja.Compile(source)
 	if err != nil {
 		t.Fatalf("compile: %v", err)
 	}
 
-	result, err := tmpl.Render(map[string]any{
-		"data": map[string]any{"a": 1, "b": 2},
-	})
+	type key string
+	for _, data := range []any{map[string]any{"z": 3, "a": 1, "b": 2}, map[key]int{"z": 3, "a": 1, "b": 2}} {
+		got, err := tmpl.Render(map[string]any{"data": data})
+		if err != nil {
+			t.Fatalf("render: %v", err)
+		}
+		if want := "a=1,b=2,z=3"; got != want {
+			t.Errorf("%T: got %q, want %q", data, got, want)
+		}
+	}
+}
+
+func TestNegativeListInsert(t *testing.T) {
+	tmpl, err := jinja.Compile(`{% set a = [1,2,3] %}{% set _ = a.insert(-1,4) %}{% set _ = a.insert(-99,5) %}{{ a }}`)
+	if err != nil {
+		t.Fatalf("compile: %v", err)
+	}
+	got, err := tmpl.Render(nil)
 	if err != nil {
 		t.Fatalf("render: %v", err)
 	}
+	if want := "[5, 1, 2, 4, 3]"; got != want {
+		t.Errorf("got %q, want %q", got, want)
+	}
+}
 
-	// Keys are sorted for deterministic output.
-	if !strings.Contains(result, "a=1") || !strings.Contains(result, "b=2") {
-		t.Errorf("unexpected dict items output: %q", result)
+func TestKeywordOrder(t *testing.T) {
+	source := `{% macro m(x) %}{{ kwargs.keys()|join(',') }}{% endmacro %}{{ m(z=1, x=2, **{'a': 3, 'b': 4}) }}`
+	tmpl, err := jinja.Compile(source)
+	if err != nil {
+		t.Fatalf("compile: %v", err)
+	}
+	for range 50 {
+		got, err := tmpl.Render(nil)
+		if err != nil {
+			t.Fatalf("render: %v", err)
+		}
+		if want := "z,a,b"; got != want {
+			t.Fatalf("got %q, want %q", got, want)
+		}
+	}
+}
+
+func TestRenderValuesIsolatesAssignments(t *testing.T) {
+	tmpl, err := jinja.Compile(`{{ name }}{% set name = 'changed' %}{% set local = true %}`)
+	if err != nil {
+		t.Fatalf("compile: %v", err)
+	}
+	data := map[string]jinja.Value{"name": jinja.NewString("original")}
+	for range 2 {
+		got, err := tmpl.RenderValues(data)
+		if err != nil {
+			t.Fatalf("render: %v", err)
+		}
+		if got != "original" || len(data) != 1 {
+			t.Fatalf("got %q with data %v, want original with only name", got, data)
+		}
+	}
+}
+
+func TestCallableNamedDict(t *testing.T) {
+	tmpl, err := jinja.Compile(`{{ dict(x='ok') }}`)
+	if err != nil {
+		t.Fatalf("compile: %v", err)
+	}
+	fn := jinja.NewCallable("dict", func(args []jinja.Value, kwargs map[string]jinja.Value) (jinja.Value, error) {
+		return kwargs["x"], nil
+	})
+	got, err := tmpl.RenderValues(map[string]jinja.Value{"dict": fn})
+	if err != nil {
+		t.Fatalf("render: %v", err)
+	}
+	if got != "ok" {
+		t.Errorf("got %q, want ok", got)
 	}
 }
 

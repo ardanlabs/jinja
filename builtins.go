@@ -31,16 +31,16 @@ var cachedBuiltins = func() *scope {
 // =============================================================================
 
 func registerGlobals(s *scope) {
-	s.set("namespace", NewCallable("namespace", builtinNamespace))
+	s.set("namespace", newOrderedCallable("namespace", builtinNamespace))
 	s.set("raise_exception", NewCallable("raise_exception", builtinRaiseException))
 	s.set("range", NewCallable("range", builtinRange))
 	s.set("joiner", NewCallable("joiner", builtinJoiner))
-	s.set("dict", NewCallable("dict", builtinDict))
+	s.set("dict", newOrderedCallable("dict", builtinDict))
 	s.set("cycler", NewCallable("cycler", builtinCycler))
 	s.set("strftime_now", NewCallable("strftime_now", builtinStrftimeNow))
 }
 
-func builtinNamespace(args []Value, kwargs map[string]Value) (Value, error) {
+func builtinNamespace(args []Value, kwargs Dict) (Value, error) {
 	ns, err := builtinDict(args, kwargs)
 	if err != nil {
 		return Undefined(), err
@@ -119,8 +119,8 @@ func builtinJoiner(args []Value, kwargs map[string]Value) (Value, error) {
 	}), nil
 }
 
-func builtinDict(args []Value, kwargs map[string]Value) (Value, error) {
-	d := NewDict()
+func builtinDict(args []Value, kwargs Dict) (Value, error) {
+	d := newDict(kwargs.Len())
 	dict := d.AsDict()
 	if len(args) > 1 {
 		return Undefined(), fmt.Errorf("dict: expected at most one positional argument")
@@ -143,8 +143,8 @@ func builtinDict(args []Value, kwargs map[string]Value) (Value, error) {
 			}
 		}
 	}
-	for k, v := range kwargs {
-		dict.Set(k, v)
+	for _, key := range kwargs.Keys {
+		dict.Set(key, kwargs.Data[key])
 	}
 	return d, nil
 }
@@ -927,42 +927,36 @@ func filterReverse(args []Value, kwargs map[string]Value) (Value, error) {
 }
 
 func filterSort(args []Value, kwargs map[string]Value) (Value, error) {
-	if len(args) == 0 || !args[0].IsList() {
+	if len(args) == 0 {
 		return NewList(nil), nil
 	}
 
-	src := args[0].AsList().Items
-	items := make([]Value, len(src))
-	copy(items, src)
-
-	reverse := false
-	if r, ok := kwargs["reverse"]; ok && r.IsBool() {
-		reverse = r.AsBool()
+	items := iterableItems(args[0])
+	if args[0].IsList() {
+		items = slices.Clone(items)
 	}
-
-	attribute := ""
-	if a, ok := kwargs["attribute"]; ok {
-		attribute = printValue(a)
-	}
-
-	sort.SliceStable(items, func(i, j int) bool {
-		left, right := items[i], items[j]
-		if attribute != "" {
-			if left.IsDict() {
-				left, _ = left.AsDict().Get(attribute)
-			}
-			if right.IsDict() {
-				right, _ = right.AsDict().Get(attribute)
-			}
+	reverse := builtinArgument(args, kwargs, 1, "reverse", NewBool(false)).IsTruthy()
+	caseSensitive := builtinArgument(args, kwargs, 2, "case_sensitive", NewBool(false)).IsTruthy()
+	attribute := builtinArgument(args, kwargs, 3, "attribute", None())
+	path := printValue(attribute)
+	key := func(v Value) Value {
+		if !attribute.IsNone() {
+			v = builtinAttribute(v, path, Undefined())
 		}
-		order, ordered := compareValues(left, right)
+		if !caseSensitive && v.IsString() {
+			return NewString(strings.ToLower(v.AsString()))
+		}
+		return v
+	}
+	slices.SortStableFunc(items, func(left, right Value) int {
+		order, ordered := compareValues(key(left), key(right))
 		if !ordered {
-			return false
+			return 0
 		}
 		if reverse {
-			return order > 0
+			return -order
 		}
-		return order < 0
+		return order
 	})
 
 	return NewList(items), nil
@@ -976,23 +970,63 @@ func filterUnique(args []Value, kwargs map[string]Value) (Value, error) {
 	src := iterableItems(args[0])
 	caseSensitive := builtinArgument(args, kwargs, 1, "case_sensitive", NewBool(false)).IsTruthy()
 	attribute := builtinArgument(args, kwargs, 2, "attribute", None())
-	var seen []Value
-	var items []Value
-	for _, item := range src {
+	path := printValue(attribute)
+
+	// Keep the original item for output. Only its comparison key is normalized.
+	texts := make(map[string]struct{})
+	integers := make(map[int64]struct{})
+	floats := make(map[float64]struct{})
+	var others []Value
+	// Grow a slice of positions rather than copying full Values on each resize.
+	positions := make([]int, 0, 8)
+	for pos, item := range src {
 		key := item
 		if !attribute.IsNone() {
-			key = builtinAttribute(item, printValue(attribute), Undefined())
+			key = builtinAttribute(item, path, Undefined())
 		}
-		if !caseSensitive && key.IsString() {
-			key = NewString(strings.ToLower(key.AsString()))
+
+		var first bool
+		switch key.kind {
+		case KindString:
+			s := key.AsString()
+			if !caseSensitive {
+				s = strings.ToLower(s)
+			}
+			first = addUnique(texts, s)
+		case KindBool, KindInt:
+			first = addUnique(integers, toInt64(key))
+		case KindFloat:
+			f := key.AsFloat()
+			if i, ok := exactInt(f); ok {
+				first = addUnique(integers, i)
+			} else {
+				first = math.IsNaN(f) || addUnique(floats, f)
+			}
+		case KindCallable:
+			first = true
+		default:
+			// Lists and dictionaries compare by contents, not pointer identity.
+			first = !slices.ContainsFunc(others, key.Equals)
+			if first {
+				others = append(others, key)
+			}
 		}
-		if !slices.ContainsFunc(seen, key.Equals) {
-			seen = append(seen, key)
-			items = append(items, item)
+		if first {
+			positions = append(positions, pos)
 		}
 	}
 
+	items := make([]Value, len(positions))
+	for i, pos := range positions {
+		items[i] = src[pos]
+	}
 	return NewList(items), nil
+}
+
+func addUnique[K comparable](seen map[K]struct{}, key K) bool {
+	before := len(seen)
+	seen[key] = struct{}{}
+	return len(seen) != before
 }
 
 func filterList(args []Value, kwargs map[string]Value) (Value, error) {
@@ -1641,16 +1675,24 @@ func toFloat64(v Value) float64 {
 // compareValues returns the ordering and whether the values are ordered.
 // A comparison involving a floating-point NaN is unordered.
 func compareValues(a, b Value) (int, bool) {
+	return comparePath(a, b, nil)
+}
+
+func comparePath(a, b Value, path *comparison) (int, bool) {
 	if a.IsString() && b.IsString() {
 		return strings.Compare(a.AsString(), b.AsString()), true
 	}
 	if a.IsList() && b.IsList() {
+		if path.contains(a.AsList(), b.AsList()) {
+			return 0, false
+		}
+		pair := comparison{a.AsList(), b.AsList(), path}
 		left, right := a.AsList().Items, b.AsList().Items
 		for i := range min(len(left), len(right)) {
 			if left[i].Equals(right[i]) {
 				continue
 			}
-			return compareValues(left[i], right[i])
+			return comparePath(left[i], right[i], &pair)
 		}
 		return cmp.Compare(len(left), len(right)), true
 	}

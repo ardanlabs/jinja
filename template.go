@@ -2,7 +2,7 @@ package jinja
 
 import (
 	"fmt"
-	"strings"
+	"maps"
 )
 
 // Template is a compiled Jinja template ready for rendering.
@@ -42,28 +42,18 @@ func (t *Template) Render(data map[string]any) (string, error) {
 
 // RenderValues is like Render but accepts pre-converted Value data.
 func (t *Template) RenderValues(data map[string]Value) (string, error) {
-	return render(t.nodes, data)
+	vals := make(map[string]Value, len(data))
+	maps.Copy(vals, data)
+	return render(t.nodes, vals)
 }
 
 // =============================================================================
 
-// render executes the AST with the given data and returns the result.
+// render takes ownership of the per-render map so assignments stay local.
 func render(nodes []node, data map[string]Value) (string, error) {
 	e := evaluator{
-		output: strings.Builder{},
-	}
-
-	// Use the cached builtins scope directly. The scope is initialized
-	// once at package init and is only read after that (lookupFilter,
-	// chained get() through parent links, passed to nested evaluators).
-	// No code path writes to e.builtins, so sharing the cached scope
-	// across renders is safe and avoids cloning ~20 entries per render.
-	e.builtins = cachedBuiltins
-
-	// Create user data scope on top of builtins.
-	e.scope = newScope(e.builtins)
-	for k, v := range data {
-		e.scope.set(k, v)
+		builtins: cachedBuiltins,
+		scope:    &scope{vars: data, parent: cachedBuiltins},
 	}
 
 	if err := e.execNodes(nodes); err != nil {

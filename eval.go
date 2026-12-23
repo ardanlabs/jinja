@@ -22,8 +22,10 @@ var (
 // =============================================================================
 
 type scope struct {
-	vars   map[string]Value
-	parent *scope
+	vars     map[string]Value
+	parent   *scope
+	loop     *loopState
+	captured bool
 }
 
 func newScope(parent *scope) *scope {
@@ -34,6 +36,9 @@ func (s *scope) get(name string) (Value, bool) {
 	if v, ok := s.vars[name]; ok {
 		return v, true
 	}
+	if s.loop != nil && name == "loop" {
+		return s.loop.value(), true
+	}
 	if s.parent != nil {
 		return s.parent.get(name)
 	}
@@ -41,7 +46,19 @@ func (s *scope) get(name string) (Value, bool) {
 }
 
 func (s *scope) set(name string, val Value) {
+	if name == "loop" {
+		s.loop = nil
+	}
 	s.vars[name] = val
+}
+
+// A closure can outlive any enclosing iteration. Stop before the shared
+// builtins scope, which is immutable and has no parent.
+func (s *scope) capture() *scope {
+	for p := s; p.parent != nil && !p.captured; p = p.parent {
+		p.captured = true
+	}
+	return s
 }
 
 // =============================================================================
@@ -135,29 +152,14 @@ func (e *evaluator) execFor(n *forNode) error {
 }
 
 func (e *evaluator) execForItems(n *forNode, iterVal Value, depth int64) error {
-
-	var items []Value
-	switch {
-	case iterVal.IsList():
-		items = iterVal.AsList().Items
-	case iterVal.IsDict():
-		d := iterVal.AsDict()
-		for _, key := range d.Keys {
-			items = append(items, NewString(key))
-		}
-	case iterVal.IsString():
-		for _, r := range iterVal.AsString() {
-			items = append(items, NewString(string(r)))
-		}
-	default:
-		// Empty iteration.
-	}
+	items := iterableItems(iterVal)
 
 	// Apply filter if present.
-	if n.filterExpr != nil {
+	if n.filterExpr != nil && len(items) > 0 {
 		var filtered []Value
+		child := newScope(e.scope)
 		for _, item := range items {
-			child := newScope(e.scope)
+			clear(child.vars)
 			bindLoopItem(child, n, item)
 			old := e.scope
 			e.scope = child
@@ -180,24 +182,10 @@ func (e *evaluator) execForItems(n *forNode, iterVal Value, depth int64) error {
 		return nil
 	}
 
-	total := int64(len(items))
-
-	// Loop metadata persists, but each iteration gets its own assignment scope.
-	loop := NewDict()
-	ld := loop.AsDict()
-	ld.Set("length", NewInt(total))
-	ld.Set("depth", NewInt(depth+1))
-	ld.Set("depth0", NewInt(depth))
-	var previous Value
-	ld.Set("changed", NewCallable("loop.changed", func(args []Value, kwargs map[string]Value) (Value, error) {
-		current := NewList(args)
-		changed := !current.Equals(previous)
-		previous = current
-		return NewBool(changed), nil
-	}))
+	loop := loopState{items: items, depth: depth}
 	if n.recursive {
-		parent := e.scope
-		ld.Set("__call__", NewCallable("loop", func(args []Value, kwargs map[string]Value) (Value, error) {
+		parent := e.scope.capture()
+		loop.value().AsDict().Set("__call__", NewCallable("loop", func(args []Value, kwargs map[string]Value) (Value, error) {
 			if len(args) != 1 {
 				return Undefined(), fmt.Errorf("recursive loop requires one iterable")
 			}
@@ -209,9 +197,18 @@ func (e *evaluator) execForItems(n *forNode, iterVal Value, depth int64) error {
 		}))
 	}
 
+	var child *scope
 	for i, item := range items {
-		child := newScope(e.scope)
-		child.set("loop", loop)
+		if child == nil || child.captured {
+			child = newScope(e.scope)
+		} else {
+			clear(child.vars)
+		}
+		child.loop = &loop
+		loop.index = i
+		if i > 0 && loop.dict.IsDict() {
+			loop.update()
+		}
 		// Set loop variable(s).
 		if n.keyVar != "" {
 			// Destructuring: for key, val in items
@@ -225,35 +222,6 @@ func (e *evaluator) execForItems(n *forNode, iterVal Value, depth int64) error {
 		} else {
 			child.set(n.valVar, item)
 		}
-
-		// Update loop object for this iteration.
-		idx := int64(i)
-		ld.Data["index"] = NewInt(idx + 1)
-		ld.Data["index0"] = NewInt(idx)
-		ld.Data["revindex"] = NewInt(total - idx)
-		ld.Data["revindex0"] = NewInt(total - idx - 1)
-		ld.Data["first"] = NewBool(i == 0)
-		ld.Data["last"] = NewBool(i == len(items)-1)
-
-		if i > 0 {
-			ld.Data["previtem"] = items[i-1]
-		} else {
-			ld.Data["previtem"] = Undefined()
-		}
-		if i < len(items)-1 {
-			ld.Data["nextitem"] = items[i+1]
-		} else {
-			ld.Data["nextitem"] = Undefined()
-		}
-
-		// cycle function — capture idx by value for closure correctness.
-		cycleIdx := idx
-		ld.Data["cycle"] = NewCallable("loop.cycle", func(args []Value, kwargs map[string]Value) (Value, error) {
-			if len(args) == 0 {
-				return Undefined(), nil
-			}
-			return args[int(cycleIdx)%len(args)], nil
-		})
 
 		old := e.scope
 		e.scope = child
@@ -273,6 +241,94 @@ func (e *evaluator) execForItems(n *forNode, iterVal Value, depth int64) error {
 	}
 
 	return nil
+}
+
+// Direct attributes need only the current position. Materialize the shared
+// dictionary when a template passes loop around or indexes it dynamically.
+type loopState struct {
+	items   []Value
+	index   int
+	depth   int64
+	dict    Value
+	changed Value
+}
+
+func (l *loopState) value() Value {
+	if l.dict.IsUndefined() {
+		l.dict = newDict(13)
+		d := l.dict.AsDict()
+		d.Set("length", NewInt(int64(len(l.items))))
+		d.Set("depth", NewInt(l.depth+1))
+		d.Set("depth0", NewInt(l.depth))
+		d.Set("changed", l.changedFunc())
+		l.update()
+	}
+	return l.dict
+}
+
+func (l *loopState) changedFunc() Value {
+	if l.changed.IsUndefined() {
+		var previous Value
+		l.changed = NewCallable("loop.changed", func(args []Value, kwargs map[string]Value) (Value, error) {
+			current := NewList(args)
+			changed := !current.Equals(previous)
+			previous = current
+			return NewBool(changed), nil
+		})
+	}
+	return l.changed
+}
+
+func (l *loopState) update() {
+	d := l.dict.AsDict()
+	for _, name := range [...]string{"index", "index0", "revindex", "revindex0", "first", "last", "previtem", "nextitem", "cycle"} {
+		d.Data[name], _ = l.attribute(name)
+	}
+}
+
+func (l *loopState) attribute(name string) (Value, bool) {
+	i, total := l.index, len(l.items)
+	switch name {
+	case "length":
+		return NewInt(int64(total)), true
+	case "depth":
+		return NewInt(l.depth + 1), true
+	case "depth0":
+		return NewInt(l.depth), true
+	case "index":
+		return NewInt(int64(i + 1)), true
+	case "index0":
+		return NewInt(int64(i)), true
+	case "revindex":
+		return NewInt(int64(total - i)), true
+	case "revindex0":
+		return NewInt(int64(total - i - 1)), true
+	case "first":
+		return NewBool(i == 0), true
+	case "last":
+		return NewBool(i == total-1), true
+	case "previtem":
+		if i > 0 {
+			return l.items[i-1], true
+		}
+		return Undefined(), true
+	case "nextitem":
+		if i+1 < total {
+			return l.items[i+1], true
+		}
+		return Undefined(), true
+	case "changed":
+		return l.changedFunc(), true
+	case "cycle":
+		return NewCallable("loop.cycle", func(args []Value, kwargs map[string]Value) (Value, error) {
+			if len(args) == 0 {
+				return Undefined(), nil
+			}
+			return args[i%len(args)], nil
+		}), true
+	default:
+		return Undefined(), false
+	}
 }
 
 func bindLoopItem(child *scope, n *forNode, item Value) {
@@ -328,20 +384,22 @@ func (e *evaluator) execMacro(n *macroNode) error {
 	// Capture the macro body and params.
 	params := n.params
 	body := n.body
-	parentScope := e.scope
-	acceptsKwargs := referencesName("kwargs", body...)
+	parentScope := e.scope.capture()
 
-	fn := NewCallable(n.name, func(args []Value, kwargs map[string]Value) (Value, error) {
+	fn := newOrderedCallable(n.name, func(args []Value, kwargs Dict) (Value, error) {
+		if len(args) > len(params) && !n.acceptsVarargs {
+			return Undefined(), fmt.Errorf("macro %s: expected at most %d positional arguments, got %d", n.name, len(params), len(args))
+		}
 		child := newScope(parentScope)
 
 		// Bind positional args.
 		for i, param := range params {
 			if i < len(args) {
-				if _, duplicate := kwargs[param.name]; duplicate {
+				if kwargs.Has(param.name) {
 					return Undefined(), fmt.Errorf("macro %s: multiple values for argument %q", n.name, param.name)
 				}
 				child.set(param.name, args[i])
-			} else if v, ok := kwargs[param.name]; ok {
+			} else if v, ok := kwargs.Get(param.name); ok {
 				child.set(param.name, v)
 			} else if param.defaultVal != nil {
 				defEval := evaluator{scope: child, builtins: e.builtins}
@@ -354,23 +412,30 @@ func (e *evaluator) execMacro(n *macroNode) error {
 				child.set(param.name, Undefined())
 			}
 		}
-		extra := NewDict()
-		for key, value := range kwargs {
-			if _, bound := child.vars[key]; !bound {
-				if !acceptsKwargs && key != "caller" {
-					return Undefined(), fmt.Errorf("macro %s: unexpected keyword argument %q", n.name, key)
-				}
-				extra.AsDict().Set(key, value)
-			}
+		var extra Value
+		if n.acceptsKwargs {
+			extra = NewDict()
 		}
-		varargs := NewList(args[min(len(args), len(params)):])
-		varargs.AsList().tuple = true
-		child.set("varargs", varargs)
-		child.set("kwargs", extra)
-
-		// Set caller if available.
-		if caller, ok := kwargs["caller"]; ok {
-			child.set("caller", caller)
+		for _, key := range kwargs.Keys {
+			if _, bound := child.vars[key]; bound {
+				continue
+			}
+			if key == "caller" {
+				child.set(key, kwargs.Data[key])
+				continue
+			}
+			if !n.acceptsKwargs {
+				return Undefined(), fmt.Errorf("macro %s: unexpected keyword argument %q", n.name, key)
+			}
+			extra.AsDict().Set(key, kwargs.Data[key])
+		}
+		if n.acceptsKwargs {
+			child.set("kwargs", extra)
+		}
+		if n.acceptsVarargs {
+			varargs := NewList(args[min(len(args), len(params)):])
+			varargs.AsList().tuple = true
+			child.set("varargs", varargs)
 		}
 
 		macroEval := evaluator{
@@ -393,7 +458,7 @@ func (e *evaluator) execCall(n *callNode) error {
 	// Create a caller callable that renders the body.
 	callerArgs := n.callerArgs
 	body := n.body
-	parentScope := e.scope
+	parentScope := e.scope.capture()
 
 	caller := NewCallable("caller", func(args []Value, kwargs map[string]Value) (Value, error) {
 		child := newScope(parentScope)
@@ -433,18 +498,18 @@ func (e *evaluator) execCall(n *callNode) error {
 			args = append(args, av)
 		}
 
-		kwargs, _, err := e.evalKeywordArgs(callEx.kwargs)
+		kwargs, err := e.evalKeywordArgs(callEx.kwargs)
 		if err != nil {
 			return err
 		}
-		if kwargs == nil {
-			kwargs = make(map[string]Value)
+		if kwargs.Data == nil {
+			kwargs.Data = make(map[string]Value)
 		}
-		if _, ok := kwargs["caller"]; !ok {
-			kwargs["caller"] = caller
+		if !kwargs.Has("caller") {
+			kwargs.Set("caller", caller)
 		}
 
-		result, err := fn.AsCallable().Fn(args, kwargs)
+		result, err := fn.call(args, kwargs)
 		if err != nil {
 			return err
 		}
@@ -461,7 +526,7 @@ func (e *evaluator) execCall(n *callNode) error {
 		return fmt.Errorf("call: expression is not callable")
 	}
 
-	result, err := fn.AsCallable().Fn(nil, map[string]Value{"caller": caller})
+	result, err := fn.call(nil, Dict{Keys: []string{"caller"}, Data: map[string]Value{"caller": caller}})
 	if err != nil {
 		return err
 	}
@@ -581,6 +646,13 @@ func (e *evaluator) evalExpr(ex expr) (Value, error) {
 }
 
 func (e *evaluator) evalAttr(n *attrExpr) (Value, error) {
+	if loop := e.scope.loop; loop != nil && loop.dict.IsUndefined() {
+		if name, ok := n.obj.(*nameExpr); ok && name.name == "loop" {
+			if v, ok := loop.attribute(n.attr); ok {
+				return v, nil
+			}
+		}
+	}
 	obj, err := e.evalExpr(n.obj)
 	if err != nil {
 		return Undefined(), err
@@ -963,9 +1035,13 @@ func (e *evaluator) evalBinary(n *binExpr) (Value, error) {
 	case "*":
 		return mulValues(left, right)
 	case "/":
-		return divValues(left, right), nil
+		divisor := toFloat64(right)
+		if divisor == 0 {
+			return Undefined(), errors.New("division by zero")
+		}
+		return NewFloat(toFloat64(left) / divisor), nil
 	case "//":
-		return floorDivValues(left, right), nil
+		return floorDivValues(left, right)
 	case "%":
 		if left.IsString() {
 			var args []any
@@ -1004,7 +1080,7 @@ func (e *evaluator) evalBinary(n *binExpr) (Value, error) {
 			}
 			return NewString(fmt.Sprintf(left.AsString(), args...)), nil
 		}
-		return modValues(left, right), nil
+		return modValues(left, right)
 	case "**":
 		return powValues(left, right), nil
 	case "~":
@@ -1075,55 +1151,42 @@ func (e *evaluator) evalCallExpr(n *callExpr) (Value, error) {
 		args[i] = v
 	}
 
-	kwargs, keys, err := e.evalKeywordArgs(n.kwargs)
+	kwargs, err := e.evalKeywordArgs(n.kwargs)
 	if err != nil {
 		return Undefined(), err
 	}
 
-	if fn.AsCallable().Name == "dict" {
-		value, err := fn.AsCallable().Fn(args, nil)
-		if err != nil {
-			return Undefined(), err
-		}
-		for _, key := range keys {
-			value.AsDict().Set(key, kwargs[key])
-		}
-		return value, nil
-	}
-	return fn.AsCallable().Fn(args, kwargs)
+	return fn.call(args, kwargs)
 }
 
-func (e *evaluator) evalKeywordArgs(keywords []kwarg) (map[string]Value, []string, error) {
+func (e *evaluator) evalKeywordArgs(keywords []kwarg) (Dict, error) {
 	if len(keywords) == 0 {
-		return nil, nil, nil
+		return Dict{}, nil
 	}
-	kwargs := make(map[string]Value, len(keywords))
-	var keys []string
+	kwargs := Dict{Keys: make([]string, 0, len(keywords)), Data: make(map[string]Value, len(keywords))}
 	for _, kw := range keywords {
 		v, err := e.evalExpr(kw.value)
 		if err != nil {
-			return nil, nil, err
+			return Dict{}, err
 		}
 		if kw.name != "" {
-			if _, exists := kwargs[kw.name]; exists {
-				return nil, nil, fmt.Errorf("duplicate keyword argument: %s", kw.name)
+			if kwargs.Has(kw.name) {
+				return Dict{}, fmt.Errorf("duplicate keyword argument: %s", kw.name)
 			}
-			kwargs[kw.name] = v
-			keys = append(keys, kw.name)
+			kwargs.Set(kw.name, v)
 			continue
 		}
 		if !v.IsDict() {
-			return nil, nil, fmt.Errorf("keyword argument expansion requires a mapping")
+			return Dict{}, errors.New("keyword argument expansion requires a mapping")
 		}
 		for _, key := range v.AsDict().Keys {
-			if _, exists := kwargs[key]; exists {
-				return nil, nil, fmt.Errorf("duplicate keyword argument: %s", key)
+			if kwargs.Has(key) {
+				return Dict{}, fmt.Errorf("duplicate keyword argument: %s", key)
 			}
-			kwargs[key] = v.AsDict().Data[key]
-			keys = append(keys, key)
+			kwargs.Set(key, v.AsDict().Data[key])
 		}
 	}
-	return kwargs, keys, nil
+	return kwargs, nil
 }
 
 func callableName(ex expr) string {
@@ -1173,12 +1236,12 @@ func (e *evaluator) evalFilter(n *filterExpr) (Value, error) {
 		args[i+1] = v
 	}
 
-	kwargs, _, err := e.evalKeywordArgs(n.kwargs)
+	kwargs, err := e.evalKeywordArgs(n.kwargs)
 	if err != nil {
 		return Undefined(), err
 	}
 
-	return filterVal.AsCallable().Fn(args, kwargs)
+	return filterVal.call(args, kwargs)
 }
 
 func (e *evaluator) evalTestExpr(n *testExpr) (Value, error) {
@@ -1285,26 +1348,27 @@ func (e *evaluator) stringMethod(obj Value, method string) (Value, error) {
 			if len(args) == 0 {
 				return Undefined(), fmt.Errorf("%s requires an argument", method)
 			}
-			runes := []rune(s)
-			start, end := 0, len(runes)
-			if len(args) > 1 && !args[1].IsNone() {
-				start = int(toInt64(args[1]))
-				if start < 0 {
-					start += len(runes)
+			part, start, valid := s, 0, true
+			if len(args) > 1 {
+				runes := []rune(s)
+				end := len(runes)
+				if !args[1].IsNone() {
+					start = int(toInt64(args[1]))
+					if start < 0 {
+						start = max(start+len(runes), 0)
+					}
 				}
-				start = max(start, 0)
-			}
-			if len(args) > 2 && !args[2].IsNone() {
-				end = int(toInt64(args[2]))
-				if end < 0 {
-					end += len(runes)
+				if len(args) > 2 && !args[2].IsNone() {
+					end = int(toInt64(args[2]))
+					if end < 0 {
+						end += len(runes)
+					}
+					end = min(max(end, 0), len(runes))
 				}
-				end = min(max(end, 0), len(runes))
-			}
-			valid := start <= end
-			part := ""
-			if valid {
-				part = string(runes[start:end])
+				valid = start <= end
+				if valid {
+					part = string(runes[start:end])
+				}
 			}
 			switch method {
 			case "startswith", "endswith":
@@ -1445,7 +1509,11 @@ func (e *evaluator) listMethod(obj Value, method string) (Value, error) {
 			if len(args) < 2 {
 				return None(), nil
 			}
-			idx := min(max(int(toInt64(args[0])), 0), list.Len())
+			idx := int(toInt64(args[0]))
+			if idx < 0 {
+				idx += list.Len()
+			}
+			idx = min(max(idx, 0), list.Len())
 			list.Items = append(list.Items, Undefined())
 			copy(list.Items[idx+1:], list.Items[idx:])
 			list.Items[idx] = args[1]
@@ -1615,46 +1683,44 @@ func mulValues(a, b Value) (Value, error) {
 	return NewInt(toInt64(a) * toInt64(b)), nil
 }
 
-func divValues(a, b Value) Value {
-	bf := toFloat64(b)
-	if bf == 0 {
-		return NewFloat(0)
-	}
-	return NewFloat(toFloat64(a) / bf)
-}
-
-func floorDivValues(a, b Value) Value {
+func floorDivValues(a, b Value) (Value, error) {
 	if a.IsFloat() || b.IsFloat() {
 		dividend, divisor := toFloat64(a), toFloat64(b)
+		if divisor == 0 {
+			return Undefined(), errors.New("floor division by zero")
+		}
 		remainder := math.Mod(dividend, divisor)
 		quotient := (dividend - remainder) / divisor
 		if remainder != 0 && math.Signbit(remainder) != math.Signbit(divisor) {
 			quotient--
 		}
 		if quotient == 0 {
-			return NewFloat(math.Copysign(0, dividend/divisor))
+			return NewFloat(math.Copysign(0, dividend/divisor)), nil
 		}
 		floor := math.Floor(quotient)
 		if quotient-floor > 0.5 {
 			floor++
 		}
-		return NewFloat(floor)
+		return NewFloat(floor), nil
 	}
 	bi := toInt64(b)
 	if bi == 0 {
-		return NewInt(0)
+		return Undefined(), errors.New("floor division by zero")
 	}
 	ai := toInt64(a)
 	quotient := ai / bi
 	if ai%bi != 0 && (ai < 0) != (bi < 0) {
 		quotient--
 	}
-	return NewInt(quotient)
+	return NewInt(quotient), nil
 }
 
-func modValues(a, b Value) Value {
+func modValues(a, b Value) (Value, error) {
 	if a.IsFloat() || b.IsFloat() {
 		divisor := toFloat64(b)
+		if divisor == 0 {
+			return Undefined(), errors.New("modulo by zero")
+		}
 		remainder := math.Mod(toFloat64(a), divisor)
 		if remainder != 0 && math.Signbit(remainder) != math.Signbit(divisor) {
 			remainder += divisor
@@ -1662,17 +1728,17 @@ func modValues(a, b Value) Value {
 		if remainder == 0 {
 			remainder = math.Copysign(0, divisor)
 		}
-		return NewFloat(remainder)
+		return NewFloat(remainder), nil
 	}
 	bi := toInt64(b)
 	if bi == 0 {
-		return NewInt(0)
+		return Undefined(), errors.New("modulo by zero")
 	}
 	remainder := toInt64(a) % bi
 	if remainder != 0 && (remainder < 0) != (bi < 0) {
 		remainder += bi
 	}
-	return NewInt(remainder)
+	return NewInt(remainder), nil
 }
 
 func powValues(a, b Value) Value {
